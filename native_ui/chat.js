@@ -516,35 +516,6 @@
       })});
     }
 
-    function VoicePanel(props) {
-      const [error, setError] = R.useState('');
-      const {voice, play} = useSound();
-      const act = (path) => () => {
-        setError('');
-        soundAction(path).catch((e) => setError(errorText(e)));
-      };
-      const close = () => {
-        if (voice.active) act('voice_stop')();
-        props.onClose();
-      };
-      const listening = play.url === '' && play.state !== 'idle';
-      let status = 'The microphone is only on while you record.';
-      if (voice.active) status = 'Recording, ' + minutes(voice.seconds);
-      else if (voice.ready) status = 'Recorded ' + minutes(voice.seconds);
-      const actions = voice.active ? [['Stop', act('voice_stop')]] : [
-        voice.ready && ['Send', props.onSend],
-        voice.ready && [listening ? 'Stop listening' : 'Listen', act(listening ? 'sound_stop' : 'sound_play')],
-        [voice.ready ? 'Record again' : 'Record', act('voice_record')],
-      ].filter((a) => a);
-      return h(Overlay, {name: 'dng-voice', style: S.dim, onClose: close, children: h(RN.View, {
-        style: S.panel,
-        children: [
-          h(RN.View, {style: S.title, children: text('Voice message', S.small, 1)}, 'title'),
-          h(RN.View, {style: S.title, children: text(error || voice.problem || status)}, 'status'),
-        ].concat(actions.map((a) => h(Row, {title: a[0], onPress: a[1]}, a[0]))),
-      })});
-    }
-
     function PingList(props) {
       const renderRow = (p) => h(Row, {title: p.author, onPress: () => props.onPick(p)});
       return h(Overlay, {name: 'dng-pings', style: S.dim, onClose: props.onClose, children: h(RN.View, {
@@ -627,12 +598,6 @@
         postJson('upload?channel=' + props.channel + reply, {path: file.path, content})
           .then(() => watchUpload(props.onSent), (e) => setStatus(errorText(e)));
       };
-      const sendVoice = () => {
-        setPanel('');
-        const reply = props.replyTo ? '&message=' + props.replyTo.id : '';
-        postJson('voice_send?channel=' + props.channel + reply, {})
-          .then(() => watchUpload(props.onSentExtra), (e) => setStatus(errorText(e)));
-      };
       const cancelUpload = () => request('upload_cancel', {method: 'POST'}).catch((e) => setStatus(errorText(e)));
       R.useEffect(() => () => {
         mounted.current = false;
@@ -654,12 +619,10 @@
           uploading
             ? h(Tool, {title: 'Cancel', label: 'Cancel upload', onPress: cancelUpload}, 'cancel')
             : h(Tool, {title: 'File', label: 'Send a file', onPress: () => setPanel('files')}, 'file'),
-          h(Tool, {title: 'Voice', label: 'Record a voice message', onPress: () => setPanel('voice')}, 'voice'),
           h(Tool, {title: 'GIF', label: 'Send a GIF', onPress: () => setPanel('gifs')}, 'gif'),
           h(Tool, {title: '@', label: 'Ping someone', onPress: props.onPingList}, 'ping'),
         ]}, 'tools'),
         panel === 'gifs' && h(GifPanel, {onPick: sendGif, onClose: closePanel}, 'gifs'),
-        panel === 'voice' && h(VoicePanel, {onSend: sendVoice, onClose: closePanel}, 'voice-panel'),
         panel === 'files' && h(FilePanel, {onPick: sendFile, onClose: closePanel}, 'files'),
         note !== '' && h(RN.Text, {children: note, style: S.small}, 'status'),
       ]});
