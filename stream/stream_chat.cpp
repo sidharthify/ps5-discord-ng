@@ -1,0 +1,485 @@
+#include "stream_chat.h"
+
+extern "C" {
+#include "discord_ident.h"
+#include "stream_log.h"
+#include "stream_ws.h"
+}
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <pthread.h>
+#include <time.h>
+#include <vector>
+
+using json = nlohmann::json;
+
+#define MAX_MESSAGES     30
+#define MAX_BODY         (2u * 1024u * 1024u)
+#define RESYNC_MS        20000u
+#define RATE_LIMIT_MS    10000u
+#define THUMB_W          640.0
+#define THUMB_H          360.0
+
+#define PERM_ADMIN        (1ull << 3)
+#define PERM_VIEW         (1ull << 10)
+#define PERM_SEND         (1ull << 11)
+#define PERM_READ_HISTORY (1ull << 16)
+
+enum { CH_TEXT = 0, CH_DM = 1, CH_GROUP_DM = 3, CH_CATEGORY = 4, CH_NEWS = 5 };
+
+struct chat_channel {
+    std::string id;
+    std::string name;
+    std::string category;
+    int category_pos;
+    int pos;
+    bool can_send;
+};
+
+struct chat_guild {
+    std::string id;
+    std::string name;
+    std::vector<chat_channel> channels;
+};
+
+struct chat_dm {
+    std::string id;
+    std::string name;
+    std::string last_message;
+};
+
+/* The one channel being read. Gateway events keep it current and a refetch
+ * every RESYNC_MS covers servers that don't push every message. */
+struct open_channel {
+    std::string id;
+    std::vector<chat_message> messages;
+    uint64_t next_fetch_ms = 0;
+    int status = 0;
+};
+
+static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_fetch_mtx = PTHREAD_MUTEX_INITIALIZER;
+static std::string g_token;
+static std::string g_user_id;
+static std::vector<chat_guild> g_guilds;
+static std::vector<chat_dm> g_dms;
+static open_channel g_open;
+
+struct lock_guard {
+    pthread_mutex_t *m;
+    explicit lock_guard(pthread_mutex_t *mtx) : m(mtx) { pthread_mutex_lock(m); }
+    ~lock_guard() { pthread_mutex_unlock(m); }
+};
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+std::string chat_str(const json &j, const char *key) {
+    if (!j.is_object()) return "";
+    auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>() : "";
+}
+
+static int num(const json &j, const char *key, int def) {
+    auto it = j.find(key);
+    return it != j.end() && it->is_number() ? it->get<int>() : def;
+}
+
+static const json &list(const json &j, const char *key) {
+    static const json empty = json::array();
+    if (!j.is_object()) return empty;
+    auto it = j.find(key);
+    return it != j.end() && it->is_array() ? *it : empty;
+}
+
+static uint64_t perm_bits(const json &j, const char *key) {
+    return strtoull(chat_str(j, key).c_str(), NULL, 10);
+}
+
+/* Discord IDs grow over time, so a longer or larger ID is newer. */
+static bool id_less(const std::string &a, const std::string &b) {
+    return a.size() != b.size() ? a.size() < b.size() : a < b;
+}
+
+static bool is_id(const char *s) {
+    size_t n = s ? strspn(s, "0123456789") : 0;
+    return n > 0 && n <= 20 && s[n] == '\0';
+}
+
+static int reply(char **out, int status, const json &j) {
+    *out = strdup(j.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
+    return *out ? status : 500;
+}
+
+static int reply_error(char **out, int status, const char *message) {
+    return reply(out, status, {{"ok", false}, {"error", message}});
+}
+
+static std::string display_name(const json &user) {
+    std::string name = chat_str(user, "global_name");
+    return name.empty() ? chat_str(user, "username") : name;
+}
+
+/* ---- Messages ---- */
+
+static json parse_attachment(const json &a) {
+    std::string mime = chat_str(a, "content_type"), url = chat_str(a, "proxy_url");
+    std::string kind = mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video" : "file";
+    json m = {{"kind", kind}, {"name", chat_str(a, "filename")}, {"url", url}};
+    int w = num(a, "width", 0), h = num(a, "height", 0);
+    if (kind == "file" || url.empty() || w <= 0 || h <= 0) return m;
+
+    double scale = std::min({1.0, THUMB_W / w, THUMB_H / h});
+    int tw = std::max(1, (int)(w * scale)), th = std::max(1, (int)(h * scale));
+    m["w"] = tw;
+    m["h"] = th;
+    m["thumb"] = url + (url.find('?') == std::string::npos ? "?" : "&") +
+                 (kind == "video" ? "format=jpeg&" : "") +
+                 "width=" + std::to_string(tw) + "&height=" + std::to_string(th);
+    return m;
+}
+
+chat_message chat_parse_message(const json &d) {
+    chat_message m;
+    m.id = chat_str(d, "id");
+    m.text = chat_str(d, "content");
+    m.time = chat_str(d, "timestamp");
+    m.media = json::array();
+    if (d.contains("author")) {
+        const json &a = d["author"];
+        std::string hash = chat_str(a, "avatar");
+        m.author_id = chat_str(a, "id");
+        m.author = display_name(a);
+        if (!hash.empty() && !m.author_id.empty())
+            m.avatar = "https://cdn.discordapp.com/avatars/" + m.author_id + "/" + hash + ".png?size=64";
+    }
+    std::string nick = d.contains("member") ? chat_str(d["member"], "nick") : "";
+    if (!nick.empty()) m.author = nick;
+    if (m.author.empty()) m.author = "Discord";
+
+    for (const json &a : list(d, "attachments")) m.media.push_back(parse_attachment(a));
+    if (!m.text.empty()) return m;
+
+    static const struct { const char *key, *label; } PLACEHOLDERS[] = {
+        {"attachments", "[Attachment]"}, {"sticker_items", "[Sticker]"}, {"embeds", "[Embed]"},
+    };
+    for (const auto &p : PLACEHOLDERS) {
+        if (!list(d, p.key).empty()) {
+            m.text = p.label;
+            break;
+        }
+    }
+    return m;
+}
+
+/* Inserts or replaces a message in the open channel. Call with g_mtx held. */
+static void store_message(const chat_message &m) {
+    auto &v = g_open.messages;
+    auto it = std::lower_bound(v.begin(), v.end(), m,
+                               [](const chat_message &a, const chat_message &b) { return id_less(a.id, b.id); });
+    if (it != v.end() && it->id == m.id) *it = m;
+    else v.insert(it, m);
+    if (v.size() > MAX_MESSAGES) v.erase(v.begin());
+}
+
+static void on_message(const json &d) {
+    std::string channel = chat_str(d, "channel_id");
+    lock_guard l(&g_mtx);
+    for (chat_dm &dm : g_dms) {
+        if (dm.id == channel) dm.last_message = chat_str(d, "id");
+    }
+    if (channel == g_open.id) store_message(chat_parse_message(d));
+}
+
+/* Edits can arrive without the author or content, so refetch instead of patching. */
+static void on_message_update(const json &d) {
+    lock_guard l(&g_mtx);
+    if (chat_str(d, "channel_id") == g_open.id) g_open.next_fetch_ms = std::min(g_open.next_fetch_ms, now_ms() + 2000u);
+}
+
+static void on_message_delete(const json &d) {
+    std::string id = chat_str(d, "id");
+    lock_guard l(&g_mtx);
+    if (chat_str(d, "channel_id") != g_open.id) return;
+    auto &v = g_open.messages;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const chat_message &m) { return m.id == id; }), v.end());
+}
+
+/* ---- Channel list ---- */
+
+/* Discord's documented order: base roles, then the channel's @everyone
+ * overwrite, then all role overwrites together, then the member's own. */
+static uint64_t channel_perms(const json &ch, uint64_t base, const std::string &guild_id,
+                              const std::vector<std::string> &roles, const std::string &user_id) {
+    if (base & PERM_ADMIN) return ~0ull;
+    uint64_t deny[3] = {0}, allow[3] = {0};
+    for (const json &o : list(ch, "permission_overwrites")) {
+        std::string id = chat_str(o, "id");
+        int step = id == guild_id ? 0 : id == user_id ? 2 : 1;
+        if (step == 1 && std::find(roles.begin(), roles.end(), id) == roles.end()) continue;
+        deny[step] |= perm_bits(o, "deny");
+        allow[step] |= perm_bits(o, "allow");
+    }
+    for (int i = 0; i < 3; i++) base = (base & ~deny[i]) | allow[i];
+    return base;
+}
+
+static std::vector<std::string> own_roles(const json &members, const std::string &user_id) {
+    std::vector<std::string> roles;
+    for (const json &m : members) {
+        std::string id = chat_str(m, "user_id");
+        if (id.empty() && m.contains("user")) id = chat_str(m["user"], "id");
+        if (id != user_id) continue;
+        for (const json &r : list(m, "roles")) {
+            if (r.is_string()) roles.push_back(r.get<std::string>());
+        }
+    }
+    return roles;
+}
+
+static chat_guild parse_guild(const json &g, const json &members, const std::string &user_id) {
+    const json &props = g.contains("properties") ? g["properties"] : g;
+    chat_guild out;
+    out.id = chat_str(g, "id");
+    out.name = chat_str(props, "name");
+
+    std::vector<std::string> roles = own_roles(members, user_id);
+    uint64_t base = chat_str(props, "owner_id") == user_id ? PERM_ADMIN : 0;
+    for (const json &r : list(g, "roles")) {
+        std::string id = chat_str(r, "id");
+        if (id == out.id || std::find(roles.begin(), roles.end(), id) != roles.end()) base |= perm_bits(r, "permissions");
+    }
+
+    std::map<std::string, const json *> categories;
+    for (const json &ch : list(g, "channels")) {
+        if (num(ch, "type", -1) == CH_CATEGORY) categories[chat_str(ch, "id")] = &ch;
+    }
+    for (const json &ch : list(g, "channels")) {
+        int type = num(ch, "type", -1);
+        if (type != CH_TEXT && type != CH_NEWS) continue;
+        uint64_t perms = channel_perms(ch, base, out.id, roles, user_id);
+        if (!(perms & PERM_VIEW) || !(perms & PERM_READ_HISTORY)) continue;
+        auto cat = categories.find(chat_str(ch, "parent_id"));
+        bool has_cat = cat != categories.end();
+        out.channels.push_back({chat_str(ch, "id"), chat_str(ch, "name"),
+                                has_cat ? chat_str(*cat->second, "name") : "",
+                                has_cat ? num(*cat->second, "position", 0) : -1,
+                                num(ch, "position", 0), (perms & PERM_SEND) != 0});
+    }
+    std::sort(out.channels.begin(), out.channels.end(), [](const chat_channel &a, const chat_channel &b) {
+        if (a.category_pos != b.category_pos) return a.category_pos < b.category_pos;
+        if (a.pos != b.pos) return a.pos < b.pos;
+        return id_less(a.id, b.id);
+    });
+    return out;
+}
+
+/* users maps IDs to names for payloads that only carry recipient_ids. */
+static bool parse_dm(const json &ch, const std::map<std::string, std::string> &users, chat_dm &out) {
+    int type = num(ch, "type", -1);
+    if (type != CH_DM && type != CH_GROUP_DM) return false;
+    out.id = chat_str(ch, "id");
+    out.last_message = chat_str(ch, "last_message_id");
+    out.name = chat_str(ch, "name");
+    if (!out.name.empty()) return true;
+
+    std::vector<std::string> names;
+    for (const json &u : list(ch, "recipients")) names.push_back(display_name(u));
+    for (const json &id : list(ch, "recipient_ids")) {
+        auto it = id.is_string() ? users.find(id.get<std::string>()) : users.end();
+        if (it != users.end()) names.push_back(it->second);
+    }
+    for (const std::string &n : names) out.name += (out.name.empty() ? "" : ", ") + n;
+    if (out.name.empty()) out.name = "Direct message";
+    return true;
+}
+
+static void on_ready(const json &d, const std::string &token) {
+    std::string user_id = d.contains("user") ? chat_str(d["user"], "id") : "";
+    std::map<std::string, std::string> users;
+    for (const json &u : list(d, "users")) users[chat_str(u, "id")] = display_name(u);
+
+    std::vector<chat_dm> dms;
+    for (const json &ch : list(d, "private_channels")) {
+        chat_dm dm;
+        if (parse_dm(ch, users, dm)) dms.push_back(std::move(dm));
+    }
+
+    /* merged_members[i] holds the member entries for guilds[i]. */
+    const json &raw = list(d, "guilds"), &merged = list(d, "merged_members");
+    std::vector<chat_guild> guilds;
+    for (size_t i = 0; i < raw.size(); i++) {
+        const json &members = i < merged.size() ? merged[i] : list(raw[i], "members");
+        guilds.push_back(parse_guild(raw[i], members, user_id));
+    }
+
+    lock_guard l(&g_mtx);
+    g_token = token;
+    g_user_id = user_id;
+    g_guilds = std::move(guilds);
+    g_dms = std::move(dms);
+    g_open = open_channel();
+}
+
+static void on_guild_create(const json &d) {
+    lock_guard l(&g_mtx);
+    chat_guild g = parse_guild(d, list(d, "members"), g_user_id);
+    auto it = std::find_if(g_guilds.begin(), g_guilds.end(), [&](const chat_guild &x) { return x.id == g.id; });
+    if (it != g_guilds.end()) *it = std::move(g);
+    else g_guilds.push_back(std::move(g));
+}
+
+static void on_channel_create(const json &d) {
+    chat_dm dm;
+    if (!parse_dm(d, {}, dm)) return;
+    lock_guard l(&g_mtx);
+    auto same = [&](const chat_dm &x) { return x.id == dm.id; };
+    if (std::none_of(g_dms.begin(), g_dms.end(), same)) g_dms.push_back(std::move(dm));
+}
+
+void chat_on_event(const std::string &evt, const json &d, const std::string &token) {
+    static const std::map<std::string, void (*)(const json &)> HANDLERS = {
+        {"GUILD_CREATE", on_guild_create},     {"CHANNEL_CREATE", on_channel_create},
+        {"MESSAGE_CREATE", on_message},        {"MESSAGE_UPDATE", on_message_update},
+        {"MESSAGE_DELETE", on_message_delete},
+    };
+    if (evt == "READY") {
+        on_ready(d, token);
+        return;
+    }
+    auto it = HANDLERS.find(evt);
+    if (it != HANDLERS.end()) it->second(d);
+}
+
+/* ---- Requests from the UI ---- */
+
+static const chat_channel *find_channel(const std::string &id) {
+    for (const chat_guild &g : g_guilds) {
+        for (const chat_channel &c : g.channels) {
+            if (c.id == id) return &c;
+        }
+    }
+    return NULL;
+}
+
+/* Call with g_mtx held. */
+static bool can_open(const std::string &id) {
+    return find_channel(id) || std::any_of(g_dms.begin(), g_dms.end(), [&](const chat_dm &dm) { return dm.id == id; });
+}
+
+static int discord_request(const char *method, const std::string &path, const std::string &token,
+                           const json *body, json &out) {
+    std::string hdrs = std::string("Origin: https://discord.com\r\nReferer: https://discord.com/channels/@me\r\n") +
+                       dng_ident_rest_headers() + "Authorization: " + token + "\r\n" +
+                       (body ? "Content-Type: application/json\r\n" : "");
+    std::string payload = body ? body->dump(-1, ' ', false, json::error_handler_t::replace) : "";
+    char *resp = NULL;
+    int status = stream_https_request("discord.com", method, path.c_str(), hdrs.c_str(),
+                                      payload.c_str(), &resp, MAX_BODY);
+    out = json::parse(resp ? resp : "", nullptr, false);
+    free(resp);
+    if (status != 200) slog("[chat] %s failed (HTTP %d)\n", method, status);
+    return status;
+}
+
+static const char *error_text(int status) {
+    static const std::map<int, const char *> TEXT = {
+        {-1, "Can't reach Discord. Check the network and try again."},
+        {401, "Your Discord sign-in expired. Sign in again."},
+        {403, "You don't have access to this channel."},
+        {404, "This channel no longer exists."},
+        {429, "Discord asked us to slow down. Try again in a few seconds."},
+    };
+    auto it = TEXT.find(status);
+    return it != TEXT.end() ? it->second : "Discord refused the request.";
+}
+
+static void refresh_messages(const std::string &id) {
+    lock_guard fetch(&g_fetch_mtx);
+    std::string token;
+    {
+        lock_guard l(&g_mtx);
+        if (g_open.id != id) {
+            g_open = open_channel();
+            g_open.id = id;
+        }
+        if (now_ms() < g_open.next_fetch_ms) return;
+        g_open.next_fetch_ms = now_ms() + RESYNC_MS;
+        token = g_token;
+    }
+    json got;
+    int status = discord_request("GET", "/api/v9/channels/" + id + "/messages?limit=" + std::to_string(MAX_MESSAGES),
+                                 token, NULL, got);
+    lock_guard l(&g_mtx);
+    if (g_open.id != id) return;
+    g_open.status = status;
+    if (status != 200 || !got.is_array()) {
+        g_open.next_fetch_ms = now_ms() + RATE_LIMIT_MS;
+        return;
+    }
+    g_open.messages.clear();
+    for (const json &m : got) store_message(chat_parse_message(m));
+}
+
+extern "C" int stream_chat_channels(char **out) {
+    json j = {{"ok", true}, {"dms", json::array()}, {"guilds", json::array()}};
+    lock_guard l(&g_mtx);
+    std::vector<chat_dm> dms = g_dms;
+    std::sort(dms.begin(), dms.end(),
+              [](const chat_dm &a, const chat_dm &b) { return id_less(b.last_message, a.last_message); });
+    for (const chat_dm &dm : dms) j["dms"].push_back({{"id", dm.id}, {"name", dm.name}});
+    for (const chat_guild &g : g_guilds) {
+        json channels = json::array();
+        for (const chat_channel &c : g.channels)
+            channels.push_back({{"id", c.id}, {"name", c.name}, {"category", c.category}, {"can_send", c.can_send}});
+        if (!channels.empty()) j["guilds"].push_back({{"id", g.id}, {"name", g.name}, {"channels", channels}});
+    }
+    return reply(out, 200, j);
+}
+
+extern "C" int stream_chat_messages(const char *channel_id, char **out) {
+    if (!is_id(channel_id)) return reply_error(out, 400, "Bad channel.");
+    {
+        lock_guard l(&g_mtx);
+        if (!can_open(channel_id)) return reply_error(out, 404, error_text(404));
+    }
+    refresh_messages(channel_id);
+
+    lock_guard l(&g_mtx);
+    if (g_open.id != channel_id) return reply_error(out, 409, "Another channel was opened.");
+    if (g_open.status != 200 && g_open.messages.empty()) return reply_error(out, 502, error_text(g_open.status));
+    json j = {{"ok", true}, {"messages", json::array()}};
+    for (const chat_message &m : g_open.messages)
+        j["messages"].push_back({{"id", m.id}, {"author", m.author}, {"avatar", m.avatar}, {"text", m.text},
+                                 {"time", m.time}, {"me", m.author_id == g_user_id}, {"media", m.media}});
+    return reply(out, 200, j);
+}
+
+/* Never retried here: a lost reply could mean the message was already posted. */
+extern "C" int stream_chat_send(const char *channel_id, const char *reply_to, const char *text, char **out) {
+    if (!is_id(channel_id)) return reply_error(out, 400, "Bad channel.");
+    if (!text || strspn(text, " \t\r\n") == strlen(text)) return reply_error(out, 400, "The message is empty.");
+    std::string token;
+    {
+        lock_guard l(&g_mtx);
+        if (!can_open(channel_id)) return reply_error(out, 404, error_text(404));
+        const chat_channel *c = find_channel(channel_id);
+        if (c && !c->can_send) return reply_error(out, 403, "You can't send messages in this channel.");
+        token = g_token;
+    }
+    json body = {{"content", text}, {"tts", false}}, sent;
+    if (is_id(reply_to)) body["message_reference"] = {{"channel_id", channel_id}, {"message_id", reply_to}};
+    int status = discord_request("POST", std::string("/api/v9/channels/") + channel_id + "/messages", token, &body, sent);
+    if (status != 200) return reply_error(out, 502, error_text(status));
+
+    lock_guard l(&g_mtx);
+    if (g_open.id == channel_id && sent.is_object()) store_message(chat_parse_message(sent));
+    return reply(out, 200, {{"ok", true}, {"id", chat_str(sent, "id")}});
+}

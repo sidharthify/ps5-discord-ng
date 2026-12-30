@@ -1,4 +1,5 @@
 #include "stream_http.h"
+#include "stream_chat.h"
 #include "stream_gw.h"
 #include "stream_log.h"
 #include "update_check.h"
@@ -9,6 +10,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -159,6 +161,90 @@ static stream_http_logout_fn g_reload_ui_fn;
 void stream_http_set_logout_handler(stream_http_logout_fn fn) { g_logout_fn = fn; }
 void stream_http_set_reload_ui_handler(stream_http_logout_fn fn) { g_reload_ui_fn = fn; }
 
+struct chat_request {
+    int fd;
+    size_t len;
+    char data[16384];
+};
+
+/* Reads the rest of a request whose headers and body arrived in pieces.
+ * Cuts the headers off at the blank line and returns the body, or NULL when it
+ * is incomplete or too big. */
+static char *read_body(struct chat_request *r) {
+    char *sep;
+    while (!(sep = strstr(r->data, "\r\n\r\n"))) {
+        ssize_t n = recv(r->fd, r->data + r->len, sizeof(r->data) - 1 - r->len, 0);
+        if (n <= 0) return NULL;
+        r->len += (size_t)n;
+        r->data[r->len] = '\0';
+    }
+    char *body = sep + 4;
+    const char *cl = strcasestr(r->data, "\r\nContent-Length:");
+    size_t want = cl && cl < sep ? strtoul(cl + 17, NULL, 10) : 0;
+    if (want >= sizeof(r->data) - (size_t)(body - r->data)) return NULL;
+    while (r->len < (size_t)(body - r->data) + want) {
+        ssize_t n = recv(r->fd, r->data + r->len, sizeof(r->data) - 1 - r->len, 0);
+        if (n <= 0) return NULL;
+        r->len += (size_t)n;
+        r->data[r->len] = '\0';
+    }
+    *sep = '\0';
+    body[want] = '\0';
+    return body;
+}
+
+/* The console's own UI is the only client allowed to read or send chat. The
+ * custom header keeps web pages open in the console's browser out. */
+static int chat_allowed(int fd, const char *req) {
+    struct sockaddr_in peer;
+    socklen_t len = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &len) != 0) return 0;
+    return ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK && strcasestr(req, "\r\nX-DNG-Action: chat") != NULL;
+}
+
+/* Runs on its own thread, since Discord can take seconds to answer and the
+ * overlay polls this server the whole time. */
+static void *chat_thread(void *arg) {
+    struct chat_request *r = arg;
+    char method[16] = {0}, path[256] = {0}, channel[24], reply_to[24];
+    char *out = NULL, *body = read_body(r);
+    int status = 404;
+    sscanf(r->data, "%15s %255s", method, path);
+    parse_qstr(path, "channel", channel, sizeof(channel));
+    parse_qstr(path, "reply", reply_to, sizeof(reply_to));
+
+    if (!body) status = 400;
+    else if (!chat_allowed(r->fd, r->data)) status = 403;
+    else if (strcmp(path, "/api/chat/channels") == 0) status = stream_chat_channels(&out);
+    else if (strncmp(path, "/api/chat/messages?", 19) == 0) status = stream_chat_messages(channel, &out);
+    else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/chat/send?", 15) == 0)
+        status = stream_chat_send(channel, reply_to, body, &out);
+
+    const char *resp = out ? out : "{\"ok\":false,\"error\":\"Request refused.\"}";
+    send_http(r->fd, status, "application/json", resp, strlen(resp));
+    free(out);
+    close(r->fd);
+    free(r);
+    return NULL;
+}
+
+/* Takes over cfd. */
+static void start_chat_thread(int cfd, const char *req, size_t n) {
+    struct chat_request *r = calloc(1, sizeof(*r));
+    pthread_t th;
+    if (r) {
+        r->fd = cfd;
+        r->len = n;
+        memcpy(r->data, req, n);
+        if (pthread_create(&th, NULL, chat_thread, r) == 0) {
+            pthread_detach(th);
+            return;
+        }
+    }
+    free(r);
+    close(cfd);
+}
+
 static void handle_client(int cfd) {
     char req[2048];
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
@@ -169,6 +255,11 @@ static void handle_client(int cfd) {
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
+
+    if (strncmp(path, "/api/chat/", 10) == 0) {
+        start_chat_thread(cfd, req, (size_t)n);
+        return;
+    }
 
     if (strcmp(method, "OPTIONS") == 0) {
         send_http(cfd, 204, "text/plain", "", 0);
