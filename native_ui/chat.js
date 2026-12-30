@@ -13,7 +13,6 @@
   const NEAR_TOP = 3;
   const GIFS_PER_ROW = 4;
   const UPLOAD_POLL_MS = 500;
-  const SOUND_POLL_MS = 400;
   const REACTIONS = ['\ud83d\udc4d', '\u2764\ufe0f', '\ud83d\ude02', '\ud83d\ude2e', '\ud83d\ude22', '\ud83d\udd25', '\ud83d\udc40', '\ud83c\udf89'];
 
   /* Calls visit with each loaded module's exports and their default export. */
@@ -41,40 +40,6 @@
         if (!j.ok) throw new Error(j.error);
         return j;
       });
-  }
-
-  function post(path, type, body) {
-    return request(path, {method: 'POST', body, headers: Object.assign({'Content-Type': type}, HEADERS)});
-  }
-
-  function postJson(path, value) {
-    return post(path, 'application/json', JSON.stringify(value));
-  }
-
-  /* The payload's player and recorder. Polled only while one of them runs. */
-  const sound = {
-    play: {url: '', state: 'idle'},
-    voice: {active: false, ready: false, seconds: 0},
-    listeners: [],
-    timer: null,
-  };
-
-  function setSound(next) {
-    sound.play = next.play;
-    sound.voice = next.voice;
-    sound.listeners.forEach((l) => l());
-    clearTimeout(sound.timer);
-    if (next.play.state !== 'idle' || next.voice.active)
-      sound.timer = setTimeout(() => request('sound').then(setSound, () => {}), SOUND_POLL_MS);
-  }
-
-  function soundAction(path, value) {
-    return postJson(path, value || {}).then(setSound);
-  }
-
-  function minutes(seconds) {
-    const s = Math.floor(seconds);
-    return Math.floor(s / 60) + ':' + (s % 60 < 10 ? '0' : '') + s % 60;
   }
 
   function errorText(e) {
@@ -191,18 +156,6 @@
       return ref;
     }
 
-    function useSound() {
-      const [, redraw] = R.useState(0);
-      R.useEffect(() => {
-        const listener = () => redraw((n) => n + 1);
-        sound.listeners.push(listener);
-        return () => {
-          sound.listeners = sound.listeners.filter((l) => l !== listener);
-        };
-      }, []);
-      return sound;
-    }
-
     function List(props) {
       const list = R.useRef(null);
       const source = R.useRef(null);
@@ -311,33 +264,8 @@
       return h(RN.Image, {source, style: props.style, resizeMode: 'contain', onError: () => setFailed(true)});
     }
 
-    function AudioClip(props) {
-      const {name, audio} = props.media;
-      const [error, setError] = R.useState('');
-      const {play} = useSound();
-      const mine = play.url === audio;
-      const busy = mine && play.state !== 'idle';
-      const press = () => {
-        setError('');
-        soundAction(busy ? 'sound_stop' : 'sound_play', {url: audio}).catch((e) => setError(errorText(e)));
-      };
-      const status = {
-        idle: 'Press to play',
-        loading: 'Loading\u2026',
-        playing: minutes(play.position) + ' / ' + minutes(play.duration) + ', press to stop',
-      }[mine ? play.state : 'idle'];
-      return h(RN.View, {
-        focusable: true, style: [S.media, S.card], accessibilityLabel: name, onPress: press,
-        children: [
-          h(RN.Text, {children: name, numberOfLines: 1}, 'name'),
-          h(RN.Text, {children: error || (mine && play.problem) || status, style: S.small}, 'status'),
-        ],
-      });
-    }
-
     function Media(props) {
       const m = props.media;
-      if (m.audio) return h(AudioClip, {media: m});
       const style = m.thumb && [S.rounded, {width: m.thumb.w * 0.8, height: m.thumb.h * 0.8}];
       const preview = m.gif ? h(Gif, {media: m, style}, 'gif') : h(RN.Image, {source: {uri: m.thumb && m.thumb.url}, style}, 'image');
       const canOpen = !!(m.full || m.gif || m.video);
@@ -516,35 +444,6 @@
       })});
     }
 
-    function VoicePanel(props) {
-      const [error, setError] = R.useState('');
-      const {voice, play} = useSound();
-      const act = (path) => () => {
-        setError('');
-        soundAction(path).catch((e) => setError(errorText(e)));
-      };
-      const close = () => {
-        if (voice.active) act('voice_stop')();
-        props.onClose();
-      };
-      const listening = play.url === '' && play.state !== 'idle';
-      let status = 'The microphone is only on while you record.';
-      if (voice.active) status = 'Recording, ' + minutes(voice.seconds);
-      else if (voice.ready) status = 'Recorded ' + minutes(voice.seconds);
-      const actions = voice.active ? [['Stop', act('voice_stop')]] : [
-        voice.ready && ['Send', props.onSend],
-        voice.ready && [listening ? 'Stop listening' : 'Listen', act(listening ? 'sound_stop' : 'sound_play')],
-        [voice.ready ? 'Record again' : 'Record', act('voice_record')],
-      ].filter((a) => a);
-      return h(Overlay, {name: 'dng-voice', style: S.dim, onClose: close, children: h(RN.View, {
-        style: S.panel,
-        children: [
-          h(RN.View, {style: S.title, children: text('Voice message', S.small, 1)}, 'title'),
-          h(RN.View, {style: S.title, children: text(error || voice.problem || status)}, 'status'),
-        ].concat(actions.map((a) => h(Row, {title: a[0], onPress: a[1]}, a[0]))),
-      })});
-    }
-
     function PingList(props) {
       const renderRow = (p) => h(Row, {title: p.author, onPress: () => props.onPick(p)});
       return h(Overlay, {name: 'dng-pings', style: S.dim, onClose: props.onClose, children: h(RN.View, {
@@ -589,33 +488,35 @@
       const mounted = R.useRef(true);
       const busy = R.useRef(false);
       const latest = useLatest(draft);
-      const say = (body, onSent) => {
+      const post = (body, onSent) => {
         if (!body || busy.current) return;
         busy.current = true;
         setStatus('Sending\u2026');
         const reply = props.replyTo ? '&message=' + props.replyTo.id : '';
-        post('send?channel=' + props.channel + reply, 'text/plain; charset=utf-8', body).then(() => {
+        request('send?channel=' + props.channel + reply, {
+          method: 'POST', body, headers: Object.assign({'Content-Type': 'text/plain; charset=utf-8'}, HEADERS),
+        }).then(() => {
           setStatus('');
           onSent();
         }, (e) => setStatus(errorText(e))).then(() => {
           busy.current = false;
         });
       };
-      const send = () => say(encodePings(latest.current.value.trim(), latest.current.pings), props.onSent);
+      const send = () => post(encodePings(latest.current.value.trim(), latest.current.pings), props.onSent);
       const sendGif = (gif) => {
         setPanel('');
-        say(gif.url, props.onSentExtra);
+        post(gif.url, props.onSentGif);
       };
-      const watchUpload = (onSent) => request('upload_status').then((u) => {
+      const watchUpload = () => request('upload_status').then((u) => {
         if (!mounted.current) return;
         setUploading(u.active);
         if (u.active) {
           setStatus('Sending ' + u.name + ', ' + Math.floor(100 * u.sent / Math.max(1, u.total)) + '%');
-          setTimeout(() => watchUpload(onSent), UPLOAD_POLL_MS);
+          setTimeout(watchUpload, UPLOAD_POLL_MS);
           return;
         }
         setStatus(u.problem);
-        if (!u.problem) onSent();
+        if (!u.problem) props.onSent();
       }).catch((e) => {
         setUploading(false);
         setStatus(errorText(e));
@@ -624,14 +525,10 @@
         setPanel('');
         const reply = props.replyTo ? '&message=' + props.replyTo.id : '';
         const content = encodePings(latest.current.value.trim(), latest.current.pings);
-        postJson('upload?channel=' + props.channel + reply, {path: file.path, content})
-          .then(() => watchUpload(props.onSent), (e) => setStatus(errorText(e)));
-      };
-      const sendVoice = () => {
-        setPanel('');
-        const reply = props.replyTo ? '&message=' + props.replyTo.id : '';
-        postJson('voice_send?channel=' + props.channel + reply, {})
-          .then(() => watchUpload(props.onSentExtra), (e) => setStatus(errorText(e)));
+        request('upload?channel=' + props.channel + reply, {
+          method: 'POST', body: JSON.stringify({path: file.path, content}),
+          headers: Object.assign({'Content-Type': 'application/json'}, HEADERS),
+        }).then(watchUpload, (e) => setStatus(errorText(e)));
       };
       const cancelUpload = () => request('upload_cancel', {method: 'POST'}).catch((e) => setStatus(errorText(e)));
       R.useEffect(() => () => {
@@ -654,12 +551,10 @@
           uploading
             ? h(Tool, {title: 'Cancel', label: 'Cancel upload', onPress: cancelUpload}, 'cancel')
             : h(Tool, {title: 'File', label: 'Send a file', onPress: () => setPanel('files')}, 'file'),
-          h(Tool, {title: 'Voice', label: 'Record a voice message', onPress: () => setPanel('voice')}, 'voice'),
           h(Tool, {title: 'GIF', label: 'Send a GIF', onPress: () => setPanel('gifs')}, 'gif'),
           h(Tool, {title: '@', label: 'Ping someone', onPress: props.onPingList}, 'ping'),
         ]}, 'tools'),
         panel === 'gifs' && h(GifPanel, {onPick: sendGif, onClose: closePanel}, 'gifs'),
-        panel === 'voice' && h(VoicePanel, {onSend: sendVoice, onClose: closePanel}, 'voice-panel'),
         panel === 'files' && h(FilePanel, {onPick: sendFile, onClose: closePanel}, 'files'),
         note !== '' && h(RN.Text, {children: note, style: S.small}, 'status'),
       ]});
@@ -701,7 +596,6 @@
         return () => {
           alive = false;
           clearInterval(timer);
-          if (sound.play.state !== 'idle') soundAction('sound_stop').catch(() => {});
         };
       }, [id]);
 
@@ -765,7 +659,7 @@
             setDraft(EMPTY_DRAFT);
             sent();
           },
-          onSentExtra: sent,
+          onSentGif: sent,
         }, 'footer');
 
       let top = null;
