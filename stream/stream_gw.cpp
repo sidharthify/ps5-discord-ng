@@ -1039,8 +1039,9 @@ static std::vector<chat_toast> g_chat_toasts;
 
 static void push_chat_toast(const json &d) {
     chat_message m = chat_parse_message(d);
-    if (m.text.empty()) return;
     std::string cid = chat_str(d, "channel_id"), text = m.text;
+    if (text.empty() && !m.media.empty()) text = "[Attachment]";
+    if (text.empty()) return;
     int is_dm = chat_str(d, "guild_id").empty();
 
     for (char &c : text) {

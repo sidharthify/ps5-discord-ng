@@ -215,19 +215,23 @@ static int chat_allowed(int fd, const char *req) {
  * overlay polls this server the whole time. */
 static void *chat_thread(void *arg) {
     struct chat_request *r = arg;
-    char method[16] = {0}, path[256] = {0}, channel[24], reply_to[24];
+    char method[16] = {0}, path[384] = {0}, channel[24], message[24], emoji[64], emoji_id[24];
     char *out = NULL, *body = read_body(r);
     int status = 404;
-    sscanf(r->data, "%15s %255s", method, path);
+    sscanf(r->data, "%15s %383s", method, path);
     parse_qstr(path, "channel", channel, sizeof(channel));
-    parse_qstr(path, "reply", reply_to, sizeof(reply_to));
+    parse_qstr(path, "message", message, sizeof(message));
+    parse_qstr(path, "emoji", emoji, sizeof(emoji));
+    parse_qstr(path, "emoji_id", emoji_id, sizeof(emoji_id));
+    int post = strcmp(method, "POST") == 0;
 
     if (!body) status = 400;
     else if (!chat_allowed(r->fd, r->data)) status = 403;
     else if (strcmp(path, "/api/chat/channels") == 0) status = stream_chat_channels(&out);
-    else if (strncmp(path, "/api/chat/messages?", 19) == 0) status = stream_chat_messages(channel, &out);
-    else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/chat/send?", 15) == 0)
-        status = stream_chat_send(channel, reply_to, body, &out);
+    else if (strncmp(path, "/api/chat/messages?", 19) == 0) status = stream_chat_messages(channel, message, &out);
+    else if (post && strncmp(path, "/api/chat/send?", 15) == 0) status = stream_chat_send(channel, message, body, &out);
+    else if (post && strncmp(path, "/api/chat/react?", 16) == 0)
+        status = stream_chat_react(channel, message, emoji, emoji_id, (int)parse_qparam(path, "on", 1), &out);
 
     const char *resp = out ? out : "{\"ok\":false,\"error\":\"Request refused.\"}";
     send_http(r->fd, status, "application/json", resp, strlen(resp));

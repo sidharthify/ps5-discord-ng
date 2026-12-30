@@ -16,6 +16,7 @@ struct chat_message {
     std::string text;
     std::string time;
     nlohmann::json media;
+    nlohmann::json reactions;
 };
 
 /* Returns j[key] when it is a string, "" otherwise. */
@@ -31,10 +32,14 @@ extern "C" {
 #endif
 
 /* Each call returns the HTTP status for the reply and a malloc'd JSON body in
- * *out (caller frees). Messages and send can block on Discord for seconds. */
+ * *out (caller frees). All but channels can block on Discord for seconds. */
 int stream_chat_channels(char **out);
-int stream_chat_messages(const char *channel_id, char **out);
+/* before is a message ID to load older messages from, or "" for the latest. */
+int stream_chat_messages(const char *channel_id, const char *before, char **out);
 int stream_chat_send(const char *channel_id, const char *reply_to, const char *text, char **out);
+/* emoji_id is "" for standard emoji. */
+int stream_chat_react(const char *channel_id, const char *message_id, const char *emoji,
+                      const char *emoji_id, int on, char **out);
 
 #ifdef __cplusplus
 }

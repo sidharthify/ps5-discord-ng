@@ -7,6 +7,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -17,7 +18,7 @@ extern "C" {
 
 using json = nlohmann::json;
 
-#define MAX_MESSAGES     30
+#define MAX_MESSAGES     50
 #define MAX_BODY         (2u * 1024u * 1024u)
 #define RESYNC_MS        20000u
 #define RATE_LIMIT_MS    10000u
@@ -25,6 +26,7 @@ using json = nlohmann::json;
 #define THUMB_H          360.0
 #define FULL_W           1920.0
 #define FULL_H           1080.0
+#define MAX_GIF_BYTES    (8 * 1024 * 1024)
 
 #define PERM_ADMIN        (1ull << 3)
 #define PERM_VIEW         (1ull << 10)
@@ -188,14 +190,56 @@ static json scaled(const std::string &url, int w, int h, double max_w, double ma
 
 static json parse_attachment(const json &a) {
     std::string mime = chat_str(a, "content_type"), url = chat_str(a, "proxy_url");
-    std::string kind = mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video" : "file";
+    bool gif = mime == "image/gif";
+    std::string kind = gif ? "gif" : mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video" : "file";
     json m = {{"kind", kind}, {"name", chat_str(a, "filename")}};
     int w = num(a, "width", 0), h = num(a, "height", 0);
     if (kind == "file" || url.empty() || w <= 0 || h <= 0) return m;
 
-    m["thumb"] = scaled(url, w, h, THUMB_W, THUMB_H, kind == "video" ? "format=jpeg&" : "");
+    m["thumb"] = scaled(url, w, h, THUMB_W, THUMB_H, kind == "video" ? "format=jpeg&" : gif ? "format=png&" : "");
     if (kind == "image") m["full"] = scaled(url, w, h, FULL_W, FULL_H, "");
+    if (gif && num(a, "size", 0) <= MAX_GIF_BYTES) m["gif"] = url;
     return m;
+}
+
+static bool replace_suffix(std::string &s, const std::string &from, const std::string &to) {
+    if (s.size() < from.size() || s.compare(s.size() - from.size(), from.size(), from) != 0) return false;
+    s.replace(s.size() - from.size(), from.size(), to);
+    return true;
+}
+
+/* GIF links arrive as MP4. Tenor and Giphy serve the same clip as a GIF, and
+ * Tenor's "AAAAM" variant is a small one. */
+static std::string gif_from_mp4(std::string url) {
+    if (!replace_suffix(url, ".mp4", ".gif")) return "";
+    size_t tag = url.find("AAAPo/");
+    if (url.find("tenor.com/") != std::string::npos && tag != std::string::npos) return url.replace(tag, 5, "AAAAM");
+    return url.find("giphy.com/") != std::string::npos ? url : "";
+}
+
+/* Linked pictures and GIFs. Returns null for every other kind of embed. */
+static json parse_embed(const json &e) {
+    std::string type = chat_str(e, "type"), link = chat_str(e, "url");
+    if ((type != "gifv" && type != "image") || !e.contains("thumbnail")) return nullptr;
+    const json &t = e["thumbnail"];
+    std::string url = chat_str(t, "proxy_url");
+    int w = t.is_object() ? num(t, "width", 0) : 0, h = t.is_object() ? num(t, "height", 0) : 0;
+    if (url.empty() || w <= 0 || h <= 0) return nullptr;
+
+    std::string path = link.substr(0, link.find('?')), gif;
+    if (type == "gifv" && e.contains("video")) gif = gif_from_mp4(chat_str(e["video"], "url"));
+    else if (replace_suffix(path, ".gif", "")) gif = url;
+    json m = {{"kind", type == "gifv" || !gif.empty() ? "gif" : "image"}, {"name", link},
+              {"thumb", scaled(url, w, h, THUMB_W, THUMB_H, "format=png&")}};
+    if (!gif.empty()) m["gif"] = gif;
+    else if (type == "image") m["full"] = scaled(url, w, h, FULL_W, FULL_H, "");
+    return m;
+}
+
+static json parse_reaction(const json &r) {
+    json e = r.is_object() && r.contains("emoji") ? r["emoji"] : json::object();
+    return {{"emoji", chat_str(e, "name")}, {"id", chat_str(e, "id")}, {"count", r.is_object() ? num(r, "count", 0) : 0},
+            {"me", r.is_object() && r.value("me", json()) == true}};
 }
 
 chat_message chat_parse_message(const json &d) {
@@ -204,6 +248,7 @@ chat_message chat_parse_message(const json &d) {
     m.text = readable_text(chat_str(d, "content"), list(d, "mentions"));
     m.time = chat_str(d, "timestamp");
     m.media = json::array();
+    m.reactions = json::array();
     if (d.contains("author")) {
         const json &a = d["author"];
         std::string hash = chat_str(a, "avatar");
@@ -217,10 +262,17 @@ chat_message chat_parse_message(const json &d) {
     if (m.author.empty()) m.author = "Discord";
 
     for (const json &a : list(d, "attachments")) m.media.push_back(parse_attachment(a));
-    if (!m.text.empty()) return m;
+    for (const json &r : list(d, "reactions")) m.reactions.push_back(parse_reaction(r));
+    for (const json &e : list(d, "embeds")) {
+        json media = parse_embed(e);
+        if (media.is_null()) continue;
+        if (m.text == chat_str(e, "url")) m.text = "";
+        m.media.push_back(media);
+    }
+    if (!m.text.empty() || !m.media.empty()) return m;
 
     static const struct { const char *key, *label; } PLACEHOLDERS[] = {
-        {"attachments", "[Attachment]"}, {"sticker_items", "[Sticker]"}, {"embeds", "[Embed]"},
+        {"sticker_items", "[Sticker]"}, {"embeds", "[Embed]"},
     };
     for (const auto &p : PLACEHOLDERS) {
         if (!list(d, p.key).empty()) {
@@ -263,6 +315,31 @@ static void on_message_delete(const json &d) {
     auto &v = g_open.messages;
     v.erase(std::remove_if(v.begin(), v.end(), [&](const chat_message &m) { return m.id == id; }), v.end());
 }
+
+static void on_reaction(const json &d, int step) {
+    json changed = parse_reaction(d);
+    lock_guard l(&g_mtx);
+    if (chat_str(d, "channel_id") != g_open.id) return;
+    for (chat_message &m : g_open.messages) {
+        if (m.id != chat_str(d, "message_id")) continue;
+        auto it = std::find_if(m.reactions.begin(), m.reactions.end(), [&](const json &r) {
+            return r["id"] == changed["id"] && (r["id"] != "" || r["emoji"] == changed["emoji"]);
+        });
+        if (it == m.reactions.end()) {
+            if (step < 0) return;
+            m.reactions.push_back(changed);
+            it = m.reactions.end() - 1;
+        }
+        json &r = *it;
+        r["count"] = r["count"].get<int>() + step;
+        if (chat_str(d, "user_id") == g_user_id) r["me"] = step > 0;
+        if (r["count"] <= 0) m.reactions.erase(it);
+        return;
+    }
+}
+
+static void on_reaction_add(const json &d) { on_reaction(d, 1); }
+static void on_reaction_remove(const json &d) { on_reaction(d, -1); }
 
 /* ---- Channel list ---- */
 
@@ -406,7 +483,8 @@ void chat_on_event(const std::string &evt, const json &d, const std::string &tok
     static const std::map<std::string, void (*)(const json &)> HANDLERS = {
         {"GUILD_CREATE", on_guild_create},     {"CHANNEL_CREATE", on_channel_create},
         {"MESSAGE_CREATE", on_message},        {"MESSAGE_UPDATE", on_message_update},
-        {"MESSAGE_DELETE", on_message_delete},
+        {"MESSAGE_DELETE", on_message_delete}, {"MESSAGE_REACTION_ADD", on_reaction_add},
+        {"MESSAGE_REACTION_REMOVE", on_reaction_remove},
     };
     if (evt == "READY") {
         on_ready(d, token);
@@ -443,6 +521,7 @@ static int discord_request(const char *method, const std::string &path, const st
                                       payload.c_str(), &resp, MAX_BODY);
     out = json::parse(resp ? resp : "", nullptr, false);
     free(resp);
+    if (status == 204) status = 200;
     if (status != 200) slog("[chat] %s failed (HTTP %d)\n", method, status);
     return status;
 }
@@ -451,12 +530,37 @@ static const char *error_text(int status) {
     static const std::map<int, const char *> TEXT = {
         {-1, "Can't reach Discord. Check the network and try again."},
         {401, "Your Discord sign-in expired. Sign in again."},
-        {403, "You don't have access to this channel."},
-        {404, "This channel no longer exists."},
+        {403, "You don't have permission to do that here."},
+        {404, "This channel or message no longer exists."},
         {429, "Discord asked us to slow down. Try again in a few seconds."},
     };
     auto it = TEXT.find(status);
     return it != TEXT.end() ? it->second : "Discord refused the request.";
+}
+
+static json message_json(const chat_message &m) {
+    return {{"id", m.id}, {"author", m.author}, {"author_id", m.author_id}, {"avatar", m.avatar}, {"text", m.text},
+            {"time", m.time}, {"me", m.author_id == g_user_id}, {"media", m.media}, {"reactions", m.reactions}};
+}
+
+static std::string messages_path(const std::string &channel) {
+    return "/api/v9/channels/" + channel + "/messages?limit=" + std::to_string(MAX_MESSAGES);
+}
+
+/* Older pages aren't kept here, the chat screen holds on to what it has. */
+static int older_messages(const std::string &channel, const std::string &before, char **out) {
+    std::string token;
+    {
+        lock_guard l(&g_mtx);
+        token = g_token;
+    }
+    json got, j = {{"ok", true}, {"messages", json::array()}};
+    int status = discord_request("GET", messages_path(channel) + "&before=" + before, token, NULL, got);
+    if (status != 200 || !got.is_array()) return reply_error(out, 502, error_text(status));
+    lock_guard l(&g_mtx);
+    for (auto it = got.rbegin(); it != got.rend(); ++it) j["messages"].push_back(message_json(chat_parse_message(*it)));
+    j["more"] = got.size() == MAX_MESSAGES;
+    return reply(out, 200, j);
 }
 
 static void refresh_messages(const std::string &id) {
@@ -473,8 +577,7 @@ static void refresh_messages(const std::string &id) {
         token = g_token;
     }
     json got;
-    int status = discord_request("GET", "/api/v9/channels/" + id + "/messages?limit=" + std::to_string(MAX_MESSAGES),
-                                 token, NULL, got);
+    int status = discord_request("GET", messages_path(id), token, NULL, got);
     lock_guard l(&g_mtx);
     if (g_open.id != id) return;
     g_open.status = status;
@@ -502,21 +605,20 @@ extern "C" int stream_chat_channels(char **out) {
     return reply(out, 200, j);
 }
 
-extern "C" int stream_chat_messages(const char *channel_id, char **out) {
+extern "C" int stream_chat_messages(const char *channel_id, const char *before, char **out) {
     if (!is_id(channel_id)) return reply_error(out, 400, "Bad channel.");
     {
         lock_guard l(&g_mtx);
         if (!can_open(channel_id)) return reply_error(out, 404, error_text(404));
     }
+    if (is_id(before)) return older_messages(channel_id, before, out);
     refresh_messages(channel_id);
 
     lock_guard l(&g_mtx);
     if (g_open.id != channel_id) return reply_error(out, 409, "Another channel was opened.");
     if (g_open.status != 200 && g_open.messages.empty()) return reply_error(out, 502, error_text(g_open.status));
     json j = {{"ok", true}, {"messages", json::array()}};
-    for (const chat_message &m : g_open.messages)
-        j["messages"].push_back({{"id", m.id}, {"author", m.author}, {"avatar", m.avatar}, {"text", m.text},
-                                 {"time", m.time}, {"me", m.author_id == g_user_id}, {"media", m.media}});
+    for (const chat_message &m : g_open.messages) j["messages"].push_back(message_json(m));
     return reply(out, 200, j);
 }
 
@@ -540,4 +642,30 @@ extern "C" int stream_chat_send(const char *channel_id, const char *reply_to, co
     lock_guard l(&g_mtx);
     if (g_open.id == channel_id && sent.is_object()) store_message(chat_parse_message(sent));
     return reply(out, 200, {{"ok", true}, {"id", chat_str(sent, "id")}});
+}
+
+static std::string url_encode(const std::string &s) {
+    static const char HEX[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '_') out += (char)c;
+        else out += {'%', HEX[c >> 4], HEX[c & 15]};
+    }
+    return out;
+}
+
+extern "C" int stream_chat_react(const char *channel_id, const char *message_id, const char *emoji,
+                                 const char *emoji_id, int on, char **out) {
+    if (!is_id(channel_id) || !is_id(message_id) || !emoji || !emoji[0]) return reply_error(out, 400, "Bad reaction.");
+    std::string token;
+    {
+        lock_guard l(&g_mtx);
+        if (!can_open(channel_id)) return reply_error(out, 404, error_text(404));
+        token = g_token;
+    }
+    std::string name = is_id(emoji_id) ? std::string(emoji) + ":" + emoji_id : emoji;
+    json ignored;
+    int status = discord_request(on ? "PUT" : "DELETE", std::string("/api/v9/channels/") + channel_id + "/messages/" +
+                                 message_id + "/reactions/" + url_encode(name) + "/@me", token, NULL, ignored);
+    return status == 200 ? reply(out, 200, {{"ok", true}}) : reply_error(out, 502, error_text(status));
 }
