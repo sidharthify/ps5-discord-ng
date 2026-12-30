@@ -10,6 +10,8 @@
   const HEADERS = {'X-DNG-Action': 'chat'};
   const POLL_MS = 1500;
   const MAX_LENGTH = 2000;
+  const NEAR_TOP = 3;
+  const REACTIONS = ['\ud83d\udc4d', '\u2764\ufe0f', '\ud83d\ude02', '\ud83d\ude2e', '\ud83d\ude22', '\ud83d\udd25', '\ud83d\udc40', '\ud83c\udf89'];
 
   /* Calls visit with each loaded module's exports and their default export. */
   function eachExport(req, visit) {
@@ -65,10 +67,43 @@
       {kind: 'header', title: s[0]}, s[1].map((view) => ({kind: 'link', title: view.title, view}))), []);
   }
 
+  /* Discord IDs grow over time, so a longer or larger one is newer. */
+  function isOlder(a, b) {
+    return a.length === b.length ? a < b : a.length < b.length;
+  }
+
+  /* The payload keeps the newest page current, so it replaces our copy of that
+   * page and the older ones stay. */
+  function mergeLatest(messages, latest) {
+    if (!latest.length) return latest;
+    return messages.filter((m) => isOlder(m.id, latest[0].id)).concat(latest);
+  }
+
+  /* Swaps the names added from the ping list for Discord's mention tags,
+   * longest first so "@Al" can't break "@Alex". */
+  function encodePings(body, pings) {
+    return Object.keys(pings).sort((a, b) => b.length - a.length)
+      .reduce((t, name) => t.split('@' + name).join('<@' + pings[name] + '>'), body);
+  }
+
   function clock(iso) {
     const d = new Date(iso);
     const pad = (n) => (n < 10 ? '0' : '') + n;
     return isNaN(d) ? '' : pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  /* Plain images don't animate. The component that does belongs to PSN chat,
+   * which isn't loaded until its screens are. */
+  function findGifComponent(req) {
+    const find = () => findExport(req, (e) => e.AnimationImage);
+    try {
+      const cards = find() ? null : findExport(req, (e) => e.ActionCardChat && e.ActionCardChat.load);
+      if (cards) cards.ActionCardChat.load().default.ChatScreen.getScreen();
+    } catch (e) {
+      return null;
+    }
+    const owner = find();
+    return owner && owner.AnimationImage;
   }
 
   function buildScreen(req, Original) {
@@ -78,6 +113,7 @@
     const parts = ['View', 'Text', 'Image', 'Button', 'TextInput', 'ListViewPS', 'FocusLayerPS', 'ActivityIndicator', 'Modal'];
     if (!R || !J || !RN || !parts.every((p) => RN[p])) return Original;
 
+    const GIF = findGifComponent(req);
     const sizes = RN.FontSizePS || {};
     const S = {
       fill: {flex: 1},
@@ -91,11 +127,22 @@
       small: {opacity: 0.7, fontSize: sizes.SizeXSmall},
       media: {marginTop: 8, alignSelf: 'flex-start'},
       rounded: {borderRadius: 8},
-      viewer: {width: 1920, height: 1080, alignItems: 'center', justifyContent: 'center', backgroundColor: '#000'},
+      overlay: {width: 1920, height: 1080, alignItems: 'center', justifyContent: 'center'},
+      dark: {backgroundColor: '#000'},
+      dim: {backgroundColor: 'rgba(0,0,0,0.7)'},
+      panel: {width: 720, maxHeight: 800, paddingVertical: 32, borderRadius: 16, backgroundColor: '#1f2126'},
+      emojiRow: {flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: 24, marginBottom: 16},
+      emoji: {width: 80, height: 80, alignItems: 'center', justifyContent: 'center', borderRadius: 8},
+      mine: {backgroundColor: 'rgba(255,255,255,0.2)'},
+      customEmoji: {width: 32, height: 32},
+      reactions: {flexDirection: 'row', flexWrap: 'wrap', marginTop: 8},
+      reaction: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, marginRight: 8, borderRadius: 8},
       center: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 56},
       button: {width: 416, alignSelf: 'center', marginTop: 24, marginBottom: 32},
       footer: {marginHorizontal: 24, marginVertical: 16},
-      input: {width: 604, minHeight: 72},
+      inputRow: {flexDirection: 'row', alignItems: 'center'},
+      input: {width: 508, minHeight: 72, marginRight: 16},
+      ping: {width: 80},
     };
 
     const h = (type, props, key) => (Array.isArray(props.children) ? J.jsxs : J.jsx)(type, props, key);
@@ -115,12 +162,28 @@
         source.current = source.current.cloneWithRows(props.rows);
         return source.current;
       }, [props.rows]);
+      const focus = R.useRef({index: 0, moved: false});
+      const shown = R.useRef(null);
       R.useEffect(() => {
-        if (props.startAtEnd && list.current && list.current.setFocusIndex)
-          list.current.setFocusIndex({index: props.rows.length - 1, animated: false, forceSetFocus: false});
-      }, [props.startAtEnd && props.rows[props.rows.length - 1].id]);
+        const rows = props.rows;
+        const old = shown.current;
+        shown.current = rows;
+        if (!props.startAtEnd || !list.current) return;
+        const go = (itemIndex, forceSetFocus) => list.current.setFocusIndex({itemIndex, animated: false, forceSetFocus});
+        const end = rows.length - 1;
+        const added = old ? rows.findIndex((r) => r.id === old[0].id) : 0;
+        if (!old) go(end, true);
+        else if (focus.current.index >= old.length - 1) go(end, false);
+        else if (added > 0) go(focus.current.index + added, false);
+      }, [props.rows]);
+      const onFocusItemChanged = (event) => {
+        const index = event.itemIndex;
+        focus.current.index = index;
+        if (index > NEAR_TOP) focus.current.moved = true;
+        else if (focus.current.moved && props.onNearTop) props.onNearTop();
+      };
       return h(RN.ListViewPS, {
-        ref: list, name: props.name, style: S.list, dataSource: data, renderRow: props.renderRow,
+        ref: list, name: props.name, style: S.list, dataSource: data, renderRow: props.renderRow, onFocusItemChanged,
         rowItemFocusable: false, showSeparator: false, edgeFading: true, bottomMarginUnderBottomItem: 16,
       });
     }
@@ -143,6 +206,24 @@
       });
     }
 
+    /* Covers the whole screen. Without ignoreParentTransform it is placed
+     * relative to the card. */
+    function Overlay(props) {
+      return h(RN.Modal, {
+        visible: true, ignoreParentTransform: true, onRequestClose: props.onClose,
+        children: h(RN.FocusLayerPS, {
+          name: props.name, style: [S.overlay, props.style], onBackKeyDown: props.onClose, children: props.children,
+        }),
+      });
+    }
+
+    function Row(props) {
+      return h(RN.View, {
+        focusable: true, style: S.link, accessibilityLabel: props.title, onPress: props.onPress,
+        children: text(props.title, null, 1),
+      });
+    }
+
     function Channels(props) {
       const [data, setData] = R.useState(null);
       const [error, setError] = R.useState('');
@@ -156,10 +237,7 @@
       const rows = R.useMemo(() => (guild ? channelRows(guild) : data ? serverRows(data) : []), [data, guild]);
       const renderRow = (row) => (row.kind === 'header'
         ? text(row.title, S.header, 1)
-        : h(RN.View, {
-          focusable: true, style: S.link, accessibilityLabel: row.title,
-          onPress: () => props.open(row.view), children: text(row.title, null, 1),
-        }));
+        : h(Row, {title: row.title, onPress: () => props.open(row.view)}));
 
       let body = h(List, {name: 'dng-channels', rows, renderRow}, 'list');
       if (error) body = h(Notice, {message: error, onRetry: load}, 'error');
@@ -171,11 +249,14 @@
     function Media(props) {
       const m = props.media;
       if (!m.thumb) return text(m.name, S.small, 1);
-      const size = {width: m.thumb.w * 0.8, height: m.thumb.h * 0.8};
+      const style = [S.rounded, {width: m.thumb.w * 0.8, height: m.thumb.h * 0.8}];
+      const animated = m.gif && GIF;
       return h(RN.View, {
-        focusable: !!m.full, style: S.media, accessibilityLabel: m.name, onPress: m.full && props.onOpen,
+        focusable: !!(m.full || animated), style: S.media, accessibilityLabel: m.name, onPress: m.full && props.onOpen,
         children: [
-          h(RN.Image, {source: {uri: m.thumb.url}, style: [S.rounded, size]}, 'image'),
+          animated
+            ? h(GIF, {source: {uri: m.gif}, style, resizeMode: 'contain', imageAnimationDecodeMode: 'progressiveDecode'}, 'gif')
+            : h(RN.Image, {source: {uri: m.thumb.url}, style}, 'image'),
           m.kind === 'video' && h(RN.Text, {children: 'Video', style: S.small}, 'label'),
         ],
       });
@@ -183,12 +264,54 @@
 
     function Viewer(props) {
       const {url, w, h: height} = props.image;
-      return h(RN.Modal, {visible: true, onRequestClose: props.onClose, children: h(RN.FocusLayerPS, {
-        name: 'dng-viewer', style: S.viewer, onBackKeyDown: props.onClose,
-        children: h(RN.View, {
-          focusable: true, accessibilityLabel: 'Close image', onPress: props.onClose,
-          children: h(RN.Image, {source: {uri: url}, style: {width: w, height}, resizeMode: 'contain'}),
-        }),
+      return h(Overlay, {name: 'dng-viewer', style: S.dark, onClose: props.onClose, children: h(RN.View, {
+        focusable: true, accessibilityLabel: 'Close image', onPress: props.onClose,
+        children: h(RN.Image, {source: {uri: url}, style: {width: w, height}, resizeMode: 'contain'}),
+      })});
+    }
+
+    function Emoji(props) {
+      const {id, emoji} = props.reaction;
+      return id
+        ? h(RN.Image, {source: {uri: 'https://cdn.discordapp.com/emojis/' + id + '.png?size=48'}, style: S.customEmoji})
+        : text(emoji);
+    }
+
+    function Reactions(props) {
+      return h(RN.View, {style: S.reactions, children: props.reactions.map((r) => h(RN.View, {
+        style: [S.reaction, r.me && S.mine],
+        children: [h(Emoji, {reaction: r}, 'emoji'), h(RN.Text, {children: ' ' + r.count, style: S.small}, 'count')],
+      }, r.id || r.emoji))});
+    }
+
+    /* What you can do with one message. */
+    function Menu(props) {
+      const {message, readOnly, replying} = props;
+      const used = message.reactions;
+      const choices = used.concat(REACTIONS.filter((e) => !used.some((r) => r.emoji === e)).map((emoji) => ({emoji, id: ''})));
+      const canPing = !readOnly && !message.me;
+      return h(Overlay, {name: 'dng-menu', style: S.dim, onClose: props.onClose, children: h(RN.View, {
+        style: S.panel,
+        children: [
+          h(RN.View, {style: S.title, children: text(message.author, S.small, 1)}, 'title'),
+          h(RN.View, {style: S.emojiRow, children: choices.map((r) => h(RN.View, {
+            focusable: true, style: [S.emoji, r.me && S.mine], accessibilityLabel: r.emoji,
+            onPress: () => props.onReact(r), children: h(Emoji, {reaction: r}),
+          }, r.id || r.emoji))}, 'emoji'),
+          !readOnly && h(Row, {title: replying ? 'Cancel reply' : 'Reply', onPress: props.onReply}, 'reply'),
+          canPing && h(Row, {title: 'Ping ' + message.author, onPress: props.onPing}, 'ping'),
+        ],
+      })});
+    }
+
+    function PingList(props) {
+      const renderRow = (p) => h(Row, {title: p.author, onPress: () => props.onPick(p)});
+      return h(Overlay, {name: 'dng-pings', style: S.dim, onClose: props.onClose, children: h(RN.View, {
+        style: [S.panel, {height: 800}],
+        children: [
+          h(RN.View, {style: S.title, children: text('Ping someone from this chat', S.small, 1)}, 'title'),
+          h(List, {name: 'dng-ping-list', rows: props.people, renderRow}, 'list'),
+        ],
       })});
     }
 
@@ -209,26 +332,29 @@
                 m.text !== '' && h(RN.Text, {children: m.text}, 'text'),
               ],
             }, 'message'),
-          ].concat(m.media.map((media, i) => h(Media, {media, onOpen: () => props.onOpen(media.full)}, 'media' + i)))}, 'body'),
+          ].concat(
+            m.media.map((media, i) => h(Media, {media, onOpen: () => props.onOpen(media.full)}, 'media' + i)),
+            m.reactions.length ? h(Reactions, {reactions: m.reactions}, 'reactions') : []
+          )}, 'body'),
         ],
       });
     }
 
     function Composer(props) {
-      const [value, setValue] = R.useState('');
+      const {draft, setDraft} = props;
       const [status, setStatus] = R.useState('');
       const busy = R.useRef(false);
-      const latest = useLatest(value);
+      const latest = useLatest(draft);
       const send = () => {
-        const body = latest.current.trim();
+        const {value, pings} = latest.current;
+        const body = encodePings(value.trim(), pings);
         if (!body || busy.current) return;
         busy.current = true;
-        setStatus('Sending…');
-        const reply = props.replyTo ? '&reply=' + props.replyTo.id : '';
+        setStatus('Sending\u2026');
+        const reply = props.replyTo ? '&message=' + props.replyTo.id : '';
         request('send?channel=' + props.channel + reply, {
           method: 'POST', body, headers: Object.assign({'Content-Type': 'text/plain; charset=utf-8'}, HEADERS),
         }).then(() => {
-          setValue('');
           setStatus('');
           props.onSent();
         }, (e) => setStatus(errorText(e))).then(() => {
@@ -236,27 +362,36 @@
         });
       };
       const placeholder = props.replyTo ? 'Reply to ' + props.replyTo.author : 'Message ' + props.title;
+      const note = status || props.notice;
       return h(RN.View, {style: S.footer, children: [
-        h(RN.TextInput, {
-          name: 'dng-chat-input', style: S.input, value, placeholder, accessibilityLabel: placeholder,
-          maxLength: MAX_LENGTH, returnKeyType: 'send', enableInputUnicodeEmoji: true,
-          onChangeText: (t) => {
-            latest.current = t;
-            setValue(t);
-          },
-          onSubmitEditing: send,
-        }, 'input'),
-        status !== '' && h(RN.Text, {children: status, style: S.small}, 'status'),
+        h(RN.View, {style: S.inputRow, children: [
+          h(RN.TextInput, {
+            name: 'dng-chat-input', style: S.input, value: draft.value, placeholder, accessibilityLabel: placeholder,
+            maxLength: MAX_LENGTH, returnKeyType: 'send', enableInputUnicodeEmoji: true,
+            onChangeText: (value) => {
+              latest.current = Object.assign({}, latest.current, {value});
+              setDraft(latest.current);
+            },
+            onSubmitEditing: send,
+          }, 'input'),
+          h(RN.Button, {title: '@', style: S.ping, accessibilityLabel: 'Ping someone', onPress: props.onPingList}, 'ping'),
+        ]}, 'row'),
+        note !== '' && h(RN.Text, {children: note, style: S.small}, 'status'),
       ]});
     }
+
+    const EMPTY_DRAFT = {value: '', pings: {}};
 
     function Chat(props) {
       const {id, title, readOnly} = props.view;
       const [messages, setMessages] = R.useState(null);
       const [error, setError] = R.useState('');
+      const [notice, setNotice] = R.useState('');
       const [replyTo, setReplyTo] = R.useState(null);
-      const [image, setImage] = R.useState(null);
+      const [draft, setDraft] = R.useState(EMPTY_DRAFT);
+      const [overlay, setOverlay] = R.useState(null);
       const refresh = R.useRef(null);
+      const history = R.useRef({busy: false, done: false});
       R.useEffect(() => {
         let alive = true;
         let last = '';
@@ -268,7 +403,7 @@
             const now = JSON.stringify(j.messages);
             if (!alive) return;
             setError('');
-            if (now !== last) setMessages(j.messages);
+            if (now !== last) setMessages((old) => mergeLatest(old || [], j.messages));
             last = now;
           }).catch((e) => {
             if (alive) setError(errorText(e));
@@ -284,28 +419,77 @@
         };
       }, [id]);
 
+      const loadOlder = () => {
+        const older = history.current;
+        if (older.busy || older.done) return;
+        older.busy = true;
+        setNotice('Loading older messages\u2026');
+        request('messages?channel=' + id + '&message=' + messages[0].id).then((j) => {
+          older.done = !j.more;
+          setNotice('');
+          setMessages((now) => j.messages.filter((m) => isOlder(m.id, now[0].id)).concat(now));
+        }).catch((e) => setNotice(errorText(e))).then(() => {
+          older.busy = false;
+        });
+      };
+      const react = (message, reaction) => {
+        const query = ['channel=' + id, 'message=' + message.id, 'emoji=' + encodeURIComponent(reaction.emoji),
+          'emoji_id=' + reaction.id, 'on=' + (reaction.me ? 0 : 1)].join('&');
+        request('react?' + query, {method: 'POST'}).then(() => setNotice(''), (e) => setNotice(errorText(e)));
+      };
+      const ping = (person) => setDraft((d) => ({
+        value: d.value + (d.value && !d.value.endsWith(' ') ? ' ' : '') + '@' + person.author + ' ',
+        pings: Object.assign({}, d.pings, {[person.author]: person.author_id}),
+      }));
+
       const replyId = replyTo && replyTo.id;
       const rows = R.useMemo(() => (messages || []).map((m) => (
         {id: m.id, message: m, replying: m.id === replyId})), [messages, replyId]);
+      const people = R.useMemo(() => {
+        const seen = {};
+        return (messages || []).slice().reverse().filter((m) => {
+          const fresh = !m.me && !seen[m.author_id];
+          seen[m.author_id] = true;
+          return fresh;
+        });
+      }, [messages]);
+      const close = () => setOverlay(null);
+      const closeThen = (action) => (value) => {
+        close();
+        action(value);
+      };
       const renderRow = (row) => h(Message, {
-        message: row.message, replying: row.replying, onOpen: setImage,
-        onPress: () => !readOnly && setReplyTo(row.replying ? null : row.message),
+        message: row.message, replying: row.replying,
+        onOpen: (image) => setOverlay({image}), onPress: () => setOverlay({menu: row.message}),
       });
 
-      let body = h(List, {name: 'dng-messages', rows, renderRow, startAtEnd: true}, 'list');
+      let body = h(List, {name: 'dng-messages', rows, renderRow, startAtEnd: true, onNearTop: loadOlder}, 'list');
       if (!messages) body = error ? h(Notice, {message: error}, 'error') : h(Loading, {}, 'loading');
       else if (!rows.length) body = h(Notice, {message: 'No messages here yet.'}, 'empty');
       const footer = readOnly
-        ? h(RN.View, {style: S.footer, children: text('You can\'t send messages in this channel.', S.small)}, 'footer')
+        ? h(RN.View, {style: S.footer, children: text(notice || 'You can\'t send messages in this channel.', S.small)}, 'footer')
         : h(Composer, {
-          channel: id, title, replyTo,
+          channel: id, title, replyTo, draft, setDraft, notice,
+          onPingList: () => (people.length ? setOverlay({pings: true}) : setNotice('Nobody else has written here yet.')),
           onSent: () => {
+            setDraft(EMPTY_DRAFT);
             setReplyTo(null);
             refresh.current();
           },
         }, 'footer');
-      const viewer = image && h(Viewer, {image, onClose: () => setImage(null)}, 'viewer');
-      return h(Page, {title, onBack: props.onBack, children: [body, footer, viewer]});
+
+      let top = null;
+      if (overlay && overlay.image) top = h(Viewer, {image: overlay.image, onClose: close}, 'viewer');
+      else if (overlay && overlay.pings) top = h(PingList, {people, onPick: closeThen(ping), onClose: close}, 'pings');
+      else if (overlay) {
+        const message = overlay.menu;
+        const replying = message.id === replyId;
+        top = h(Menu, {
+          message, readOnly, replying, onClose: close, onReact: closeThen((r) => react(message, r)),
+          onReply: closeThen(() => setReplyTo(replying ? null : message)), onPing: closeThen(() => ping(message)),
+        }, 'menu');
+      }
+      return h(Page, {title, onBack: props.onBack, children: [body, footer, top]});
     }
 
     /* The stack is the path of views opened from Sony's page, which stays at
