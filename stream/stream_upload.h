@@ -5,6 +5,16 @@
  * convention as stream_chat.h. */
 
 #ifdef __cplusplus
+#include <string>
+
+struct voice_note {
+    std::string path, waveform;
+    double seconds;
+};
+
+/* Sends a recording as a Discord voice message. */
+int upload_voice(const char *channel_id, const char *reply_to, const voice_note &note, char **out);
+
 extern "C" {
 #endif
 

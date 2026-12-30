@@ -192,9 +192,10 @@ static json scaled(const std::string &url, int w, int h, double max_w, double ma
 static json parse_attachment(const json &a) {
     std::string mime = chat_str(a, "content_type"), url = chat_str(a, "proxy_url");
     bool gif = mime == "image/gif";
-    std::string kind = gif ? "gif" : mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video" : "file";
+    std::string kind = gif ? "gif" : mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video"
+                     : mime.rfind("audio/", 0) == 0 ? "audio" : "file";
     json m = {{"kind", kind}, {"name", chat_str(a, "filename")}};
-    if (kind == "video") m["video"] = chat_str(a, "url");
+    if (kind == "video" || kind == "audio") m[kind] = chat_str(a, "url");
     int w = num(a, "width", 0), h = num(a, "height", 0);
     if (kind == "file" || url.empty() || w <= 0 || h <= 0) return m;
 

@@ -2,6 +2,7 @@
 #include "stream_chat.h"
 #include "stream_gw.h"
 #include "stream_log.h"
+#include "stream_sound.h"
 #include "stream_upload.h"
 #include "update_check.h"
 #include "version.h"
@@ -237,6 +238,12 @@ static void *chat_thread(void *arg) {
     else if (strcmp(path, "/api/chat/upload_status") == 0) status = stream_upload_status(&out);
     else if (post && strcmp(path, "/api/chat/upload_cancel") == 0) status = stream_upload_cancel(&out);
     else if (post && strncmp(path, "/api/chat/upload?", 17) == 0) status = stream_upload_start(channel, message, body, &out);
+    else if (strcmp(path, "/api/chat/sound") == 0) status = stream_sound_status(&out);
+    else if (post && strcmp(path, "/api/chat/sound_play") == 0) status = stream_sound_play(body, &out);
+    else if (post && strcmp(path, "/api/chat/sound_stop") == 0) status = stream_sound_stop(&out);
+    else if (post && strcmp(path, "/api/chat/voice_record") == 0) status = stream_voice_record(&out);
+    else if (post && strcmp(path, "/api/chat/voice_stop") == 0) status = stream_voice_stop(&out);
+    else if (post && strncmp(path, "/api/chat/voice_send?", 21) == 0) status = stream_voice_send(channel, message, &out);
     else if (post && strncmp(path, "/api/chat/react?", 16) == 0)
         status = stream_chat_react(channel, message, emoji, emoji_id, (int)parse_qparam(path, "on", 1), &out);
 

@@ -31,12 +31,12 @@ for f in main libressl_dyn vault remote_auth qr_svg setup_http presence hbc_patc
     OBJS+=("$BUILD/$f.o")
 done
 
-for f in stream_log stream_avcap stream_ws stream_dave stream_rtp stream_http discord_ident; do
+for f in stream_log stream_avcap stream_ws stream_dave stream_rtp stream_http discord_ident audio_device; do
     "$CC" $CFLAGS -c "$STREAM/$f.c" -o "$BUILD/$f.o"
     OBJS+=("$BUILD/$f.o")
 done
 
-for f in stream_gw stream_chat stream_upload; do
+for f in stream_gw stream_chat stream_upload stream_sound audio_codec; do
     "$CXX" $CXXFLAGS -c "$STREAM/$f.cpp" -o "$BUILD/$f.o"
     OBJS+=("$BUILD/$f.o")
 done

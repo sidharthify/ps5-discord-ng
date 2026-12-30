@@ -468,10 +468,11 @@ static size_t dechunk(char *buf, size_t len) {
     return out;
 }
 
-int stream_https_request(const char *host, const char *method, const char *path,
-                         const char *headers, const char *body,
-                         char **out_body, size_t max_body) {
+static int https_exchange(const char *host, const char *method, const char *path,
+                          const char *headers, const char *body,
+                          char **out_body, size_t *out_len, size_t max_body) {
     *out_body = NULL;
+    *out_len = 0;
     int fd;
     SSL_CTX *ctx;
     SSL *ssl;
@@ -530,6 +531,7 @@ int stream_https_request(const char *host, const char *method, const char *path,
     memmove(resp, b, len);
     resp[len] = '\0';
     *out_body = resp;
+    *out_len = len;
     resp = NULL;
 
 out:
@@ -541,6 +543,17 @@ out:
     SSL_CTX_free(ctx);
     close(fd);
     return status;
+}
+
+int stream_https_request(const char *host, const char *method, const char *path,
+                         const char *headers, const char *body,
+                         char **out_body, size_t max_body) {
+    size_t len;
+    return https_exchange(host, method, path, headers, body, out_body, &len, max_body);
+}
+
+int stream_https_get(const char *host, const char *path, char **out_body, size_t *out_len, size_t max_body) {
+    return https_exchange(host, "GET", path, NULL, NULL, out_body, out_len, max_body);
 }
 
 int stream_https_put_file(const char *host, const char *path, int file_fd, uint64_t size,
