@@ -12,6 +12,7 @@
   const MAX_LENGTH = 2000;
   const NEAR_TOP = 3;
   const GIFS_PER_ROW = 4;
+  const UPLOAD_POLL_MS = 500;
   const REACTIONS = ['\ud83d\udc4d', '\u2764\ufe0f', '\ud83d\ude02', '\ud83d\ude2e', '\ud83d\ude22', '\ud83d\udd25', '\ud83d\udc40', '\ud83c\udf89'];
 
   /* Calls visit with each loaded module's exports and their default export. */
@@ -87,6 +88,10 @@
       .reduce((t, name) => t.split('@' + name).join('<@' + pings[name] + '>'), body);
   }
 
+  function fileSize(bytes) {
+    return bytes < 1048576 ? Math.ceil(bytes / 1024) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB';
+  }
+
   function clock(iso) {
     const d = new Date(iso);
     const pad = (n) => (n < 10 ? '0' : '') + n;
@@ -129,10 +134,12 @@
       center: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 56},
       button: {width: 416, alignSelf: 'center', marginTop: 24, marginBottom: 32},
       footer: {marginHorizontal: 24, marginVertical: 16},
-      inputRow: {flexDirection: 'row', alignItems: 'center'},
-      input: {width: 396, minHeight: 72, marginRight: 16},
-      ping: {width: 72, marginRight: 8},
-      gifButton: {width: 104},
+      tools: {flexDirection: 'row', alignItems: 'center', marginTop: 12},
+      input: {width: 604, minHeight: 72},
+      tool: {
+        minWidth: 72, height: 56, paddingHorizontal: 16, marginRight: 12, borderRadius: 28,
+        alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.1)',
+      },
       gifPanel: {width: 1200, height: 900},
       gifList: {width: 1136},
       gifRow: {flexDirection: 'row', paddingVertical: 8},
@@ -216,6 +223,13 @@
       return h(RN.View, {
         focusable: true, style: S.link, accessibilityLabel: props.title, onPress: props.onPress,
         children: text(props.title, null, 1),
+      });
+    }
+
+    /* Sony's Button has padding that pushes short labels off centre. */
+    function Tool(props) {
+      return h(RN.View, {
+        focusable: true, style: S.tool, accessibilityLabel: props.label, onPress: props.onPress, children: text(props.title, null, 1),
       });
     }
 
@@ -393,6 +407,43 @@
       })});
     }
 
+    function FilePanel(props) {
+      const [data, setData] = R.useState(null);
+      const [error, setError] = R.useState('');
+      const load = () => {
+        setError('');
+        request('files').then(setData, (e) => setError(errorText(e)));
+      };
+      R.useEffect(load, []);
+      const rows = R.useMemo(() => {
+        const out = [];
+        let place = '';
+        (data ? data.files : []).forEach((file) => {
+          if (file.place !== place) {
+            place = file.place;
+            out.push({header: place});
+          }
+          out.push({file});
+        });
+        return out;
+      }, [data]);
+      const renderRow = (row) => (row.header
+        ? text(row.header, S.header, 1)
+        : h(Row, {title: row.file.name + ' \u00b7 ' + fileSize(row.file.size), onPress: () => props.onPick(row.file)}));
+
+      let body = h(List, {name: 'dng-file-list', rows, renderRow}, 'list');
+      if (error) body = h(Notice, {message: error, onRetry: load}, 'error');
+      else if (!data) body = h(Loading, {}, 'loading');
+      else if (!rows.length) {
+        const message = 'Nothing to send yet. Take a screenshot, plug in a USB drive, or copy files to ' + data.folder + ' over FTP.';
+        body = h(Notice, {message, onRetry: load}, 'empty');
+      }
+      return h(Overlay, {name: 'dng-files', style: S.dim, onClose: props.onClose, children: h(RN.View, {
+        style: [S.panel, {height: 800}],
+        children: [h(RN.View, {style: S.title, children: text('Send a file', S.small, 1)}, 'title'), body],
+      })});
+    }
+
     function PingList(props) {
       const renderRow = (p) => h(Row, {title: p.author, onPress: () => props.onPick(p)});
       return h(Overlay, {name: 'dng-pings', style: S.dim, onClose: props.onClose, children: h(RN.View, {
@@ -432,7 +483,9 @@
     function Composer(props) {
       const {draft, setDraft} = props;
       const [status, setStatus] = R.useState('');
-      const [panel, setPanel] = R.useState(false);
+      const [panel, setPanel] = R.useState('');
+      const [uploading, setUploading] = R.useState(false);
+      const mounted = R.useRef(true);
       const busy = R.useRef(false);
       const latest = useLatest(draft);
       const post = (body, onSent) => {
@@ -451,26 +504,58 @@
       };
       const send = () => post(encodePings(latest.current.value.trim(), latest.current.pings), props.onSent);
       const sendGif = (gif) => {
-        setPanel(false);
+        setPanel('');
         post(gif.url, props.onSentGif);
       };
+      const watchUpload = () => request('upload_status').then((u) => {
+        if (!mounted.current) return;
+        setUploading(u.active);
+        if (u.active) {
+          setStatus('Sending ' + u.name + ', ' + Math.floor(100 * u.sent / Math.max(1, u.total)) + '%');
+          setTimeout(watchUpload, UPLOAD_POLL_MS);
+          return;
+        }
+        setStatus(u.problem);
+        if (!u.problem) props.onSent();
+      }).catch((e) => {
+        setUploading(false);
+        setStatus(errorText(e));
+      });
+      const sendFile = (file) => {
+        setPanel('');
+        const reply = props.replyTo ? '&message=' + props.replyTo.id : '';
+        const content = encodePings(latest.current.value.trim(), latest.current.pings);
+        request('upload?channel=' + props.channel + reply, {
+          method: 'POST', body: JSON.stringify({path: file.path, content}),
+          headers: Object.assign({'Content-Type': 'application/json'}, HEADERS),
+        }).then(watchUpload, (e) => setStatus(errorText(e)));
+      };
+      const cancelUpload = () => request('upload_cancel', {method: 'POST'}).catch((e) => setStatus(errorText(e)));
+      R.useEffect(() => () => {
+        mounted.current = false;
+      }, []);
+      const closePanel = () => setPanel('');
       const placeholder = props.replyTo ? 'Reply to ' + props.replyTo.author : 'Message ' + props.title;
       const note = status || props.notice;
       return h(RN.View, {style: S.footer, children: [
-        h(RN.View, {style: S.inputRow, children: [
-          h(RN.TextInput, {
-            name: 'dng-chat-input', style: S.input, value: draft.value, placeholder, accessibilityLabel: placeholder,
-            maxLength: MAX_LENGTH, returnKeyType: 'send', enableInputUnicodeEmoji: true,
-            onChangeText: (value) => {
-              latest.current = Object.assign({}, latest.current, {value});
-              setDraft(latest.current);
-            },
-            onSubmitEditing: send,
-          }, 'input'),
-          h(RN.Button, {title: '@', style: S.ping, accessibilityLabel: 'Ping someone', onPress: props.onPingList}, 'ping'),
-          h(RN.Button, {title: 'GIF', style: S.gifButton, onPress: () => setPanel(true)}, 'gif'),
-        ]}, 'row'),
-        panel && h(GifPanel, {onPick: sendGif, onClose: () => setPanel(false)}, 'panel'),
+        h(RN.TextInput, {
+          name: 'dng-chat-input', style: S.input, value: draft.value, placeholder, accessibilityLabel: placeholder,
+          maxLength: MAX_LENGTH, returnKeyType: 'send', enableInputUnicodeEmoji: true,
+          onChangeText: (value) => {
+            latest.current = Object.assign({}, latest.current, {value});
+            setDraft(latest.current);
+          },
+          onSubmitEditing: send,
+        }, 'input'),
+        h(RN.View, {style: S.tools, children: [
+          uploading
+            ? h(Tool, {title: 'Cancel', label: 'Cancel upload', onPress: cancelUpload}, 'cancel')
+            : h(Tool, {title: 'File', label: 'Send a file', onPress: () => setPanel('files')}, 'file'),
+          h(Tool, {title: 'GIF', label: 'Send a GIF', onPress: () => setPanel('gifs')}, 'gif'),
+          h(Tool, {title: '@', label: 'Ping someone', onPress: props.onPingList}, 'ping'),
+        ]}, 'tools'),
+        panel === 'gifs' && h(GifPanel, {onPick: sendGif, onClose: closePanel}, 'gifs'),
+        panel === 'files' && h(FilePanel, {onPick: sendFile, onClose: closePanel}, 'files'),
         note !== '' && h(RN.Text, {children: note, style: S.small}, 'status'),
       ]});
     }
