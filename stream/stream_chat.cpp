@@ -123,13 +123,13 @@ static bool is_id(const char *s) {
     return n > 0 && n <= 20 && s[n] == '\0';
 }
 
-static int reply(char **out, int status, const json &j) {
+int chat_reply(char **out, int status, const json &j) {
     *out = strdup(j.dump(-1, ' ', false, json::error_handler_t::replace).c_str());
     return *out ? status : 500;
 }
 
-static int reply_error(char **out, int status, const char *message) {
-    return reply(out, status, {{"ok", false}, {"error", message}});
+int chat_reply_error(char **out, int status, const char *message) {
+    return chat_reply(out, status, {{"ok", false}, {"error", message}});
 }
 
 static std::string display_name(const json &user) {
@@ -542,8 +542,7 @@ static bool can_open(const std::string &id) {
     return find_channel(id) || std::any_of(g_dms.begin(), g_dms.end(), [&](const chat_dm &dm) { return dm.id == id; });
 }
 
-static int discord_request(const char *method, const std::string &path, const std::string &token,
-                           const json *body, json &out) {
+int chat_request(const char *method, const std::string &path, const std::string &token, const json *body, json &out) {
     std::string hdrs = std::string("Origin: https://discord.com\r\nReferer: https://discord.com/channels/@me\r\n") +
                        dng_ident_rest_headers() + "Authorization: " + token + "\r\n" +
                        (body ? "Content-Type: application/json\r\n" : "");
@@ -558,7 +557,7 @@ static int discord_request(const char *method, const std::string &path, const st
     return status;
 }
 
-static const char *error_text(int status) {
+const char *chat_error_text(int status) {
     static const std::map<int, const char *> TEXT = {
         {-1, "Can't reach Discord. Check the network and try again."},
         {401, "Your Discord sign-in expired. Sign in again."},
@@ -587,12 +586,12 @@ static int older_messages(const std::string &channel, const std::string &before,
         token = g_token;
     }
     json got, j = {{"ok", true}, {"messages", json::array()}};
-    int status = discord_request("GET", messages_path(channel) + "&before=" + before, token, NULL, got);
-    if (status != 200 || !got.is_array()) return reply_error(out, 502, error_text(status));
+    int status = chat_request("GET", messages_path(channel) + "&before=" + before, token, NULL, got);
+    if (status != 200 || !got.is_array()) return chat_reply_error(out, 502, chat_error_text(status));
     lock_guard l(&g_mtx);
     for (auto it = got.rbegin(); it != got.rend(); ++it) j["messages"].push_back(message_json(chat_parse_message(*it)));
     j["more"] = got.size() == MAX_MESSAGES;
-    return reply(out, 200, j);
+    return chat_reply(out, 200, j);
 }
 
 static void refresh_messages(const std::string &id) {
@@ -609,7 +608,7 @@ static void refresh_messages(const std::string &id) {
         token = g_token;
     }
     json got;
-    int status = discord_request("GET", messages_path(id), token, NULL, got);
+    int status = chat_request("GET", messages_path(id), token, NULL, got);
     lock_guard l(&g_mtx);
     if (g_open.id != id) return;
     g_open.status = status;
@@ -634,46 +633,54 @@ extern "C" int stream_chat_channels(char **out) {
             channels.push_back({{"id", c.id}, {"name", c.name}, {"category", c.category}, {"can_send", c.can_send}});
         if (!channels.empty()) j["guilds"].push_back({{"id", g.id}, {"name", g.name}, {"channels", channels}});
     }
-    return reply(out, 200, j);
+    return chat_reply(out, 200, j);
 }
 
 extern "C" int stream_chat_messages(const char *channel_id, const char *before, char **out) {
-    if (!is_id(channel_id)) return reply_error(out, 400, "Bad channel.");
+    if (!is_id(channel_id)) return chat_reply_error(out, 400, "Bad channel.");
     {
         lock_guard l(&g_mtx);
-        if (!can_open(channel_id)) return reply_error(out, 404, error_text(404));
+        if (!can_open(channel_id)) return chat_reply_error(out, 404, chat_error_text(404));
     }
     if (is_id(before)) return older_messages(channel_id, before, out);
     refresh_messages(channel_id);
 
     lock_guard l(&g_mtx);
-    if (g_open.id != channel_id) return reply_error(out, 409, "Another channel was opened.");
-    if (g_open.status != 200 && g_open.messages.empty()) return reply_error(out, 502, error_text(g_open.status));
+    if (g_open.id != channel_id) return chat_reply_error(out, 409, "Another channel was opened.");
+    if (g_open.status != 200 && g_open.messages.empty()) return chat_reply_error(out, 502, chat_error_text(g_open.status));
     json j = {{"ok", true}, {"messages", json::array()}};
     for (const chat_message &m : g_open.messages) j["messages"].push_back(message_json(m));
-    return reply(out, 200, j);
+    return chat_reply(out, 200, j);
+}
+
+int chat_check_send(const char *channel_id, std::string &token, char **out) {
+    if (!is_id(channel_id)) return chat_reply_error(out, 400, "Bad channel.");
+    lock_guard l(&g_mtx);
+    if (!can_open(channel_id)) return chat_reply_error(out, 404, chat_error_text(404));
+    const chat_channel *c = find_channel(channel_id);
+    if (c && !c->can_send) return chat_reply_error(out, 403, "You can't send messages in this channel.");
+    token = g_token;
+    return 200;
 }
 
 /* Never retried here: a lost reply could mean the message was already posted. */
-extern "C" int stream_chat_send(const char *channel_id, const char *reply_to, const char *text, char **out) {
-    if (!is_id(channel_id)) return reply_error(out, 400, "Bad channel.");
-    if (!text || strspn(text, " \t\r\n") == strlen(text)) return reply_error(out, 400, "The message is empty.");
-    std::string token;
-    {
-        lock_guard l(&g_mtx);
-        if (!can_open(channel_id)) return reply_error(out, 404, error_text(404));
-        const chat_channel *c = find_channel(channel_id);
-        if (c && !c->can_send) return reply_error(out, 403, "You can't send messages in this channel.");
-        token = g_token;
-    }
-    json body = {{"content", text}, {"tts", false}}, sent;
-    if (is_id(reply_to)) body["message_reference"] = {{"channel_id", channel_id}, {"message_id", reply_to}};
-    int status = discord_request("POST", std::string("/api/v9/channels/") + channel_id + "/messages", token, &body, sent);
-    if (status != 200) return reply_error(out, 502, error_text(status));
-
+int chat_post_message(const std::string &channel, const std::string &reply_to, const std::string &token, json message) {
+    json sent;
+    if (is_id(reply_to.c_str())) message["message_reference"] = {{"channel_id", channel}, {"message_id", reply_to}};
+    int status = chat_request("POST", "/api/v9/channels/" + channel + "/messages", token, &message, sent);
+    if (status != 200) return status;
     lock_guard l(&g_mtx);
-    if (g_open.id == channel_id && sent.is_object()) store_message(chat_parse_message(sent));
-    return reply(out, 200, {{"ok", true}, {"id", chat_str(sent, "id")}});
+    if (g_open.id == channel && sent.is_object()) store_message(chat_parse_message(sent));
+    return 200;
+}
+
+extern "C" int stream_chat_send(const char *channel_id, const char *reply_to, const char *text, char **out) {
+    std::string token;
+    int status = chat_check_send(channel_id, token, out);
+    if (status != 200) return status;
+    if (!text || strspn(text, " \t\r\n") == strlen(text)) return chat_reply_error(out, 400, "The message is empty.");
+    status = chat_post_message(channel_id, reply_to ? reply_to : "", token, {{"content", text}, {"tts", false}});
+    return status == 200 ? chat_reply(out, 200, {{"ok", true}}) : chat_reply_error(out, 502, chat_error_text(status));
 }
 
 static std::string url_encode(const std::string &s) {
@@ -688,18 +695,18 @@ static std::string url_encode(const std::string &s) {
 
 extern "C" int stream_chat_react(const char *channel_id, const char *message_id, const char *emoji,
                                  const char *emoji_id, int on, char **out) {
-    if (!is_id(channel_id) || !is_id(message_id) || !emoji || !emoji[0]) return reply_error(out, 400, "Bad reaction.");
+    if (!is_id(channel_id) || !is_id(message_id) || !emoji || !emoji[0]) return chat_reply_error(out, 400, "Bad reaction.");
     std::string token;
     {
         lock_guard l(&g_mtx);
-        if (!can_open(channel_id)) return reply_error(out, 404, error_text(404));
+        if (!can_open(channel_id)) return chat_reply_error(out, 404, chat_error_text(404));
         token = g_token;
     }
     std::string name = is_id(emoji_id) ? std::string(emoji) + ":" + emoji_id : emoji;
     json ignored;
-    int status = discord_request(on ? "PUT" : "DELETE", std::string("/api/v9/channels/") + channel_id + "/messages/" +
+    int status = chat_request(on ? "PUT" : "DELETE", std::string("/api/v9/channels/") + channel_id + "/messages/" +
                                  message_id + "/reactions/" + url_encode(name) + "/@me", token, NULL, ignored);
-    return status == 200 ? reply(out, 200, {{"ok", true}}) : reply_error(out, 502, error_text(status));
+    return status == 200 ? chat_reply(out, 200, {{"ok", true}}) : chat_reply_error(out, 502, chat_error_text(status));
 }
 
 extern "C" int stream_chat_gifs(const char *query, char **out) {
@@ -710,12 +717,12 @@ extern "C" int stream_chat_gifs(const char *query, char **out) {
     }
     path += query && query[0] ? "search?q=" + url_encode(query) + "&" : "trending-gifs?";
     json got, j = {{"ok", true}, {"gifs", json::array()}};
-    int status = discord_request("GET", path + "media_format=gif&provider=tenor&locale=en-US", token, NULL, got);
-    if (status != 200 || !got.is_array()) return reply_error(out, 502, error_text(status));
+    int status = chat_request("GET", path + "media_format=gif&provider=tenor&locale=en-US", token, NULL, got);
+    if (status != 200 || !got.is_array()) return chat_reply_error(out, 502, chat_error_text(status));
     for (const json &g : got) {
         if (j["gifs"].size() == MAX_GIFS) break;
         std::string url = chat_str(g, "url"), src = chat_str(g, "src");
         if (!url.empty() && !src.empty()) j["gifs"].push_back({{"url", url}, {"gif", src}, {"title", chat_str(g, "title")}});
     }
-    return reply(out, 200, j);
+    return chat_reply(out, 200, j);
 }

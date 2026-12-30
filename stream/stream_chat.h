@@ -28,6 +28,23 @@ chat_message chat_parse_message(const nlohmann::json &d);
 /* Feed every gateway dispatch event here. */
 void chat_on_event(const std::string &evt, const nlohmann::json &d, const std::string &token);
 
+/* Fills *out for the calls below and returns status. */
+int chat_reply(char **out, int status, const nlohmann::json &j);
+int chat_reply_error(char **out, int status, const char *message);
+
+/* Signed-in Discord API call. Returns the HTTP status, with 204 as 200. */
+int chat_request(const char *method, const std::string &path, const std::string &token,
+                 const nlohmann::json *body, nlohmann::json &out);
+const char *chat_error_text(int status);
+
+/* Returns 200 and the token if the account can write in the channel, or
+ * replies with the reason it can't. */
+int chat_check_send(const char *channel_id, std::string &token, char **out);
+
+/* Posts a message and adds it to the open channel. reply_to can be "". */
+int chat_post_message(const std::string &channel, const std::string &reply_to, const std::string &token,
+                      nlohmann::json message);
+
 extern "C" {
 #endif
 

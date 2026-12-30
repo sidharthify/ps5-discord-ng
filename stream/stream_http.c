@@ -2,6 +2,7 @@
 #include "stream_chat.h"
 #include "stream_gw.h"
 #include "stream_log.h"
+#include "stream_upload.h"
 #include "update_check.h"
 #include "version.h"
 #include "web_panel.h"
@@ -232,6 +233,10 @@ static void *chat_thread(void *arg) {
     else if (strncmp(path, "/api/chat/messages?", 19) == 0) status = stream_chat_messages(channel, message, &out);
     else if (strncmp(path, "/api/chat/gifs?", 15) == 0) status = stream_chat_gifs(query, &out);
     else if (post && strncmp(path, "/api/chat/send?", 15) == 0) status = stream_chat_send(channel, message, body, &out);
+    else if (strcmp(path, "/api/chat/files") == 0) status = stream_upload_files(&out);
+    else if (strcmp(path, "/api/chat/upload_status") == 0) status = stream_upload_status(&out);
+    else if (post && strcmp(path, "/api/chat/upload_cancel") == 0) status = stream_upload_cancel(&out);
+    else if (post && strncmp(path, "/api/chat/upload?", 17) == 0) status = stream_upload_start(channel, message, body, &out);
     else if (post && strncmp(path, "/api/chat/react?", 16) == 0)
         status = stream_chat_react(channel, message, emoji, emoji_id, (int)parse_qparam(path, "on", 1), &out);
 

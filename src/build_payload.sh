@@ -36,7 +36,7 @@ for f in stream_log stream_avcap stream_ws stream_dave stream_rtp stream_http di
     OBJS+=("$BUILD/$f.o")
 done
 
-for f in stream_gw stream_chat; do
+for f in stream_gw stream_chat stream_upload; do
     "$CXX" $CXXFLAGS -c "$STREAM/$f.cpp" -o "$BUILD/$f.o"
     OBJS+=("$BUILD/$f.o")
 done
