@@ -1,5 +1,6 @@
 out/
 src/caves_embed.h
+src/web_chat.h
 src/web_panel.h
 src/web_setup.h
 dumper/
