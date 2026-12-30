@@ -69,6 +69,11 @@ static std::vector<chat_guild> g_guilds;
 static std::vector<chat_dm> g_dms;
 static open_channel g_open;
 
+/* Role and channel names by ID, for mentions. Has its own lock because
+ * messages are parsed both with and without g_mtx held. */
+static pthread_mutex_t g_names_mtx = PTHREAD_MUTEX_INITIALIZER;
+static std::map<std::string, std::string> g_names;
+
 struct lock_guard {
     pthread_mutex_t *m;
     explicit lock_guard(pthread_mutex_t *mtx) : m(mtx) { pthread_mutex_lock(m); }
@@ -129,6 +134,47 @@ static std::string display_name(const json &user) {
 
 /* ---- Messages ---- */
 
+/* Turns the inside of a <...> tag into text, or returns "" if it isn't one of
+ * Discord's mention or custom emoji tags. */
+static std::string tag_text(const std::string &tag, const std::map<std::string, std::string> &users) {
+    size_t colon = tag.find(':'), last = tag.rfind(':');
+    if ((colon == 0 || tag.rfind("a:", 0) == 0) && last > colon && is_id(tag.c_str() + last + 1))
+        return tag.substr(colon, last - colon + 1);
+
+    static const struct { const char *prefix, *mark; bool user; } KINDS[] = {
+        {"@&", "@", false}, {"@!", "@", true}, {"@", "@", true}, {"#", "#", false},
+    };
+    for (const auto &k : KINDS) {
+        size_t n = strlen(k.prefix);
+        if (tag.compare(0, n, k.prefix) != 0 || !is_id(tag.c_str() + n)) continue;
+        lock_guard l(&g_names_mtx);
+        const auto &names = k.user ? users : g_names;
+        auto it = names.find(tag.substr(n));
+        return k.mark + (it != names.end() ? it->second : std::string("unknown"));
+    }
+    return "";
+}
+
+static std::string readable_text(const std::string &raw, const json &mentions) {
+    std::map<std::string, std::string> users;
+    for (const json &u : mentions) {
+        std::string nick = u.is_object() && u.contains("member") ? chat_str(u["member"], "nick") : "";
+        users[chat_str(u, "id")] = nick.empty() ? display_name(u) : nick;
+    }
+    std::string out;
+    for (size_t i = 0; i < raw.size(); i++) {
+        size_t end = raw[i] == '<' ? raw.find('>', i) : std::string::npos;
+        std::string text = end != std::string::npos ? tag_text(raw.substr(i + 1, end - i - 1), users) : "";
+        if (text.empty()) {
+            out += raw[i];
+        } else {
+            out += text;
+            i = end;
+        }
+    }
+    return out;
+}
+
 static json parse_attachment(const json &a) {
     std::string mime = chat_str(a, "content_type"), url = chat_str(a, "proxy_url");
     std::string kind = mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video" : "file";
@@ -149,7 +195,7 @@ static json parse_attachment(const json &a) {
 chat_message chat_parse_message(const json &d) {
     chat_message m;
     m.id = chat_str(d, "id");
-    m.text = chat_str(d, "content");
+    m.text = readable_text(chat_str(d, "content"), list(d, "mentions"));
     m.time = chat_str(d, "timestamp");
     m.media = json::array();
     if (d.contains("author")) {
@@ -257,15 +303,19 @@ static chat_guild parse_guild(const json &g, const json &members, const std::str
         if (id == out.id || std::find(roles.begin(), roles.end(), id) != roles.end()) base |= perm_bits(r, "permissions");
     }
 
+    std::map<std::string, std::string> names;
+    for (const json &r : list(g, "roles")) names[chat_str(r, "id")] = chat_str(r, "name");
+
     std::map<std::string, const json *> categories;
     for (const json &ch : list(g, "channels")) {
         if (num(ch, "type", -1) == CH_CATEGORY) categories[chat_str(ch, "id")] = &ch;
     }
     for (const json &ch : list(g, "channels")) {
         int type = num(ch, "type", -1);
-        if (type != CH_TEXT && type != CH_NEWS) continue;
         uint64_t perms = channel_perms(ch, base, out.id, roles, user_id);
-        if (!(perms & PERM_VIEW) || !(perms & PERM_READ_HISTORY)) continue;
+        if (!(perms & PERM_VIEW)) continue;
+        names[chat_str(ch, "id")] = chat_str(ch, "name");
+        if ((type != CH_TEXT && type != CH_NEWS) || !(perms & PERM_READ_HISTORY)) continue;
         auto cat = categories.find(chat_str(ch, "parent_id"));
         bool has_cat = cat != categories.end();
         out.channels.push_back({chat_str(ch, "id"), chat_str(ch, "name"),
@@ -278,6 +328,8 @@ static chat_guild parse_guild(const json &g, const json &members, const std::str
         if (a.pos != b.pos) return a.pos < b.pos;
         return id_less(a.id, b.id);
     });
+    lock_guard l(&g_names_mtx);
+    for (const auto &n : names) g_names[n.first] = n.second;
     return out;
 }
 
