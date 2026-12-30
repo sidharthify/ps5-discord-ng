@@ -203,7 +203,9 @@
         busy.current = true;
         setStatus('Sending…');
         const reply = props.replyTo ? '&reply=' + props.replyTo.id : '';
-        request('send?channel=' + props.channel + reply, {method: 'POST', body}).then(() => {
+        request('send?channel=' + props.channel + reply, {
+          method: 'POST', body, headers: Object.assign({'Content-Type': 'text/plain; charset=utf-8'}, HEADERS),
+        }).then(() => {
           setValue('');
           setStatus('');
           props.onSent();
