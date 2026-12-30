@@ -215,7 +215,7 @@ static int chat_allowed(int fd, const char *req) {
  * overlay polls this server the whole time. */
 static void *chat_thread(void *arg) {
     struct chat_request *r = arg;
-    char method[16] = {0}, path[384] = {0}, channel[24], message[24], emoji[64], emoji_id[24];
+    char method[16] = {0}, path[384] = {0}, channel[24], message[24], emoji[64], emoji_id[24], query[128];
     char *out = NULL, *body = read_body(r);
     int status = 404;
     sscanf(r->data, "%15s %383s", method, path);
@@ -223,12 +223,14 @@ static void *chat_thread(void *arg) {
     parse_qstr(path, "message", message, sizeof(message));
     parse_qstr(path, "emoji", emoji, sizeof(emoji));
     parse_qstr(path, "emoji_id", emoji_id, sizeof(emoji_id));
+    parse_qstr(path, "q", query, sizeof(query));
     int post = strcmp(method, "POST") == 0;
 
     if (!body) status = 400;
     else if (!chat_allowed(r->fd, r->data)) status = 403;
     else if (strcmp(path, "/api/chat/channels") == 0) status = stream_chat_channels(&out);
     else if (strncmp(path, "/api/chat/messages?", 19) == 0) status = stream_chat_messages(channel, message, &out);
+    else if (strncmp(path, "/api/chat/gifs?", 15) == 0) status = stream_chat_gifs(query, &out);
     else if (post && strncmp(path, "/api/chat/send?", 15) == 0) status = stream_chat_send(channel, message, body, &out);
     else if (post && strncmp(path, "/api/chat/react?", 16) == 0)
         status = stream_chat_react(channel, message, emoji, emoji_id, (int)parse_qparam(path, "on", 1), &out);

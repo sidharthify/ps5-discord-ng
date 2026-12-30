@@ -40,6 +40,8 @@ int stream_chat_send(const char *channel_id, const char *reply_to, const char *t
 /* emoji_id is "" for standard emoji. */
 int stream_chat_react(const char *channel_id, const char *message_id, const char *emoji,
                       const char *emoji_id, int on, char **out);
+/* GIFs matching query, or the trending ones when it is "". */
+int stream_chat_gifs(const char *query, char **out);
 
 #ifdef __cplusplus
 }

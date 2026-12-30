@@ -19,6 +19,7 @@ extern "C" {
 using json = nlohmann::json;
 
 #define MAX_MESSAGES     50
+#define MAX_GIFS         24
 #define MAX_BODY         (2u * 1024u * 1024u)
 #define RESYNC_MS        20000u
 #define RATE_LIMIT_MS    10000u
@@ -237,14 +238,16 @@ static json parse_embed(const json &e) {
     std::string type = chat_str(e, "type"), link = chat_str(e, "url"), title = chat_str(e, "title");
     embed_image image = find_image(e, "thumbnail"), video = find_image(e, "video");
     if (image.url.empty()) image = find_image(e, "image");
+    if (type == "gifv" && (!e.contains("video") || !e["video"].is_object())) type = "image";
     json m = {{"kind", "link"}, {"name", title}};
 
     if (type == "gifv" || type == "image") {
         std::string path = link.substr(0, link.find('?')), gif;
-        if (type == "gifv" && e.contains("video")) gif = gif_from_mp4(chat_str(e["video"], "url"));
+        if (type == "gifv") gif = gif_from_mp4(chat_str(e["video"], "url"));
         else if (replace_suffix(path, ".gif", "")) gif = image.url;
         m = {{"kind", type == "gifv" || !gif.empty() ? "gif" : "image"}, {"name", link}};
         if (!gif.empty()) m["gif"] = gif;
+        else if (type == "gifv") m["video"] = video.url.empty() ? chat_str(e["video"], "url") : video.url;
     } else if (type == "video" && !video.url.empty()) {
         m = {{"kind", "video"}, {"name", link}, {"video", video.url}};
         if (image.url.empty()) {
@@ -697,4 +700,22 @@ extern "C" int stream_chat_react(const char *channel_id, const char *message_id,
     int status = discord_request(on ? "PUT" : "DELETE", std::string("/api/v9/channels/") + channel_id + "/messages/" +
                                  message_id + "/reactions/" + url_encode(name) + "/@me", token, NULL, ignored);
     return status == 200 ? reply(out, 200, {{"ok", true}}) : reply_error(out, 502, error_text(status));
+}
+
+extern "C" int stream_chat_gifs(const char *query, char **out) {
+    std::string token, path = "/api/v9/gifs/";
+    {
+        lock_guard l(&g_mtx);
+        token = g_token;
+    }
+    path += query && query[0] ? "search?q=" + url_encode(query) + "&" : "trending-gifs?";
+    json got, j = {{"ok", true}, {"gifs", json::array()}};
+    int status = discord_request("GET", path + "media_format=gif&provider=tenor&locale=en-US", token, NULL, got);
+    if (status != 200 || !got.is_array()) return reply_error(out, 502, error_text(status));
+    for (const json &g : got) {
+        if (j["gifs"].size() == MAX_GIFS) break;
+        std::string url = chat_str(g, "url"), src = chat_str(g, "src");
+        if (!url.empty() && !src.empty()) j["gifs"].push_back({{"url", url}, {"gif", src}, {"title", chat_str(g, "title")}});
+    }
+    return reply(out, 200, j);
 }
