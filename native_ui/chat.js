@@ -51,20 +51,18 @@
     return post(path, 'application/json', JSON.stringify(value));
   }
 
-  /* The payload's player and recorder. Polled only while one of them runs. */
+  /* The payload's audio player. Polled only while it runs. */
   const sound = {
     play: {url: '', state: 'idle'},
-    voice: {active: false, ready: false, seconds: 0},
     listeners: [],
     timer: null,
   };
 
   function setSound(next) {
     sound.play = next.play;
-    sound.voice = next.voice;
     sound.listeners.forEach((l) => l());
     clearTimeout(sound.timer);
-    if (next.play.state !== 'idle' || next.voice.active)
+    if (next.play.state !== 'idle')
       sound.timer = setTimeout(() => request('sound').then(setSound, () => {}), SOUND_POLL_MS);
   }
 

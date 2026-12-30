@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <string>
 #include <vector>
 
 /* Decoded audio, read a block at a time. read fills interleaved frames and
@@ -34,35 +33,6 @@ private:
     size_t block_frames = 0, block_pos = 0;
     int16_t prev[2] = {0, 0}, cur[2] = {0, 0};
     double step, offset = 1.0;
-};
-
-/* Encodes mono speech into an Ogg Opus file, the format of Discord's voice
- * messages. */
-class voice_encoder {
-public:
-    explicit voice_encoder(int rate);
-    ~voice_encoder();
-    voice_encoder(const voice_encoder &) = delete;
-    voice_encoder &operator=(const voice_encoder &) = delete;
-
-    void add(const int16_t *samples, size_t count);
-    std::string finish();
-    double seconds() const;
-
-    /* Loudness over time as Discord draws it, one byte per bar. */
-    std::string waveform() const;
-
-private:
-    void encode(const int16_t *frame, int page_flags);
-    void write_page(const std::string &packet, int flags);
-
-    struct OpusEncoder *enc;
-    int rate;
-    std::vector<int16_t> pending;
-    std::vector<uint8_t> levels;
-    std::string file;
-    uint64_t granule = 0;
-    uint32_t sequence = 0;
 };
 
 #endif

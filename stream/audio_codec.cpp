@@ -9,16 +9,10 @@
 #include <opus/opus.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 
 #define OPUS_RATE       48000
 #define OPUS_MAX_FRAMES 5760 /* 120 ms, the longest Opus packet */
-#define VOICE_BITRATE   32000
-#define FRAMES_PER_SEC  50
-#define MAX_BARS        256
-#define PAGE_FIRST      2
-#define PAGE_LAST       4
 
 static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -158,97 +152,4 @@ size_t audio_converter::read(int16_t *out, size_t frames) {
         offset += step;
     }
     return frames;
-}
-
-static void put_le(std::string &s, uint64_t v, int bytes) {
-    for (int i = 0; i < bytes; i++) s += (char)(v >> (8 * i));
-}
-
-static uint32_t ogg_crc(const std::string &s) {
-    uint32_t crc = 0;
-    for (unsigned char c : s) {
-        crc ^= (uint32_t)c << 24;
-        for (int i = 0; i < 8; i++) crc = crc << 1 ^ (crc & 0x80000000u ? 0x04c11db7u : 0);
-    }
-    return crc;
-}
-
-voice_encoder::voice_encoder(int input_rate) : rate(input_rate) {
-    int err = 0, lookahead = 0;
-    enc = opus_encoder_create(rate, 1, OPUS_APPLICATION_VOIP, &err);
-    opus_encoder_ctl(enc, OPUS_SET_BITRATE(VOICE_BITRATE));
-    opus_encoder_ctl(enc, OPUS_GET_LOOKAHEAD(&lookahead));
-    std::string head = "OpusHead", tags = "OpusTags";
-    head += (char)1;
-    head += (char)1;
-    put_le(head, (uint64_t)(lookahead * (OPUS_RATE / rate)), 2);
-    put_le(head, (uint64_t)rate, 4);
-    put_le(head, 0, 3);
-    put_le(tags, 3, 4);
-    tags += "dng";
-    put_le(tags, 0, 4);
-    write_page(head, PAGE_FIRST);
-    write_page(tags, 0);
-}
-
-voice_encoder::~voice_encoder() {
-    opus_encoder_destroy(enc);
-}
-
-/* One packet per page. Packets here are far below the 64 KB page limit. */
-void voice_encoder::write_page(const std::string &packet, int flags) {
-    std::string page = "OggS";
-    page += (char)0;
-    page += (char)flags;
-    put_le(page, granule, 8);
-    put_le(page, 1, 4);
-    put_le(page, sequence++, 4);
-    put_le(page, 0, 4);
-    page += (char)(packet.size() / 255 + 1);
-    page.append(packet.size() / 255, (char)255);
-    page += (char)(packet.size() % 255);
-    page += packet;
-    std::string crc;
-    put_le(crc, ogg_crc(page), 4);
-    file += page.replace(22, 4, crc);
-}
-
-void voice_encoder::encode(const int16_t *samples, int page_flags) {
-    const int frame = rate / FRAMES_PER_SEC;
-    unsigned char out[1500];
-    double sum = 0;
-    for (int i = 0; i < frame; i++) sum += (double)samples[i] * samples[i];
-    levels.push_back((uint8_t)std::min(255.0, std::sqrt(sum / frame) / 32768.0 * 255.0 * 4.0));
-    int n = opus_encode(enc, samples, frame, out, sizeof(out));
-    granule += OPUS_RATE / FRAMES_PER_SEC;
-    if (n > 0) write_page(std::string((char *)out, (size_t)n), page_flags);
-}
-
-void voice_encoder::add(const int16_t *samples, size_t count) {
-    const size_t frame = (size_t)(rate / FRAMES_PER_SEC);
-    pending.insert(pending.end(), samples, samples + count);
-    size_t used = 0;
-    for (; used + frame <= pending.size(); used += frame) encode(&pending[used], 0);
-    pending.erase(pending.begin(), pending.begin() + (std::ptrdiff_t)used);
-}
-
-std::string voice_encoder::finish() {
-    pending.resize((size_t)(rate / FRAMES_PER_SEC));
-    encode(pending.data(), PAGE_LAST);
-    return file;
-}
-
-double voice_encoder::seconds() const {
-    return (double)levels.size() / FRAMES_PER_SEC;
-}
-
-std::string voice_encoder::waveform() const {
-    size_t bars = std::min<size_t>(MAX_BARS, std::max<size_t>(1, levels.size() / 5));
-    std::string out;
-    for (size_t b = 0; b < bars && !levels.empty(); b++) {
-        auto from = levels.begin() + (std::ptrdiff_t)(b * levels.size() / bars);
-        auto to = levels.begin() + (std::ptrdiff_t)((b + 1) * levels.size() / bars);
-        out += (char)*std::max_element(from, to);
-    }
-    return out;
 }

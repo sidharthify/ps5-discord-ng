@@ -2,7 +2,6 @@
 #include "audio_codec.h"
 #include "audio_device.h"
 #include "stream_chat.h"
-#include "stream_upload.h"
 
 extern "C" {
 #include "stream_log.h"
@@ -10,17 +9,12 @@ extern "C" {
 }
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <pthread.h>
 
 using json = nlohmann::json;
 
-#ifndef VOICE_PATH
-#define VOICE_PATH "/data/discord-ng/voice-message.ogg"
-#endif
 #define MAX_AUDIO_BYTES (32u * 1024u * 1024u)
-#define MAX_VOICE_SECS  300
 
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_speaker_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -33,12 +27,6 @@ static struct {
     double position, duration;
 } g_play;
 
-static struct {
-    bool active, stop, ready;
-    double seconds;
-    std::string waveform, problem;
-} g_voice;
-
 struct lock_guard {
     pthread_mutex_t *m;
     explicit lock_guard(pthread_mutex_t *mtx) : m(mtx) { pthread_mutex_lock(m); }
@@ -49,23 +37,6 @@ struct play_job {
     unsigned id;
     std::string url;
 };
-
-static bool start_thread(void *(*fn)(void *), void *arg) {
-    pthread_t th;
-    if (pthread_create(&th, NULL, fn, arg) != 0) return false;
-    pthread_detach(th);
-    return true;
-}
-
-static std::vector<uint8_t> read_file(const char *path) {
-    std::vector<uint8_t> data;
-    FILE *f = fopen(path, "rb");
-    if (!f) return data;
-    uint8_t buf[4096];
-    while (size_t n = fread(buf, 1, sizeof(buf), f)) data.insert(data.end(), buf, buf + n);
-    fclose(f);
-    return data;
-}
 
 /* Splits an attachment URL. Only Discord's own file hosts are allowed. */
 static bool split_url(const std::string &url, std::string &host, std::string &path) {
@@ -82,7 +53,6 @@ static bool split_url(const std::string &url, std::string &host, std::string &pa
 
 static std::vector<uint8_t> load_audio(const std::string &url) {
     std::string host, path;
-    if (url.empty()) return read_file(VOICE_PATH);
     if (!split_url(url, host, path)) return {};
     char *body = NULL;
     size_t len = 0;
@@ -139,7 +109,7 @@ static void *play_thread(void *arg) {
 extern "C" int stream_sound_play(const char *request, char **out) {
     json req = json::parse(request ? request : "", nullptr, false);
     std::string host, path, url = chat_str(req, "url");
-    if (!url.empty() && !split_url(url, host, path)) return chat_reply_error(out, 400, "This audio can't be played.");
+    if (!split_url(url, host, path)) return chat_reply_error(out, 400, "This audio can't be played.");
     play_job *job = new play_job{0, url};
     {
         lock_guard l(&g_mtx);
@@ -149,10 +119,12 @@ extern "C" int stream_sound_play(const char *request, char **out) {
         g_play.problem = "";
         g_play.position = g_play.duration = 0;
     }
-    if (!start_thread(play_thread, job)) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, play_thread, job) != 0) {
         delete job;
         return chat_reply_error(out, 500, "Can't start playback.");
     }
+    pthread_detach(th);
     return stream_sound_status(out);
 }
 
@@ -166,91 +138,11 @@ extern "C" int stream_sound_stop(char **out) {
     return stream_sound_status(out);
 }
 
-static const char *record_voice(voice_encoder *&encoder) {
-    int rate = 0, handle = audio_in_open(&rate);
-    if (handle < 0) return "The PS5 didn't let us use the microphone.";
-    encoder = new voice_encoder(rate);
-    int16_t block[AUDIO_IN_FRAMES];
-    const char *problem = "";
-    while (encoder->seconds() < MAX_VOICE_SECS) {
-        if (audio_in_read(handle, block) < 0) {
-            problem = "The microphone stopped working.";
-            break;
-        }
-        encoder->add(block, AUDIO_IN_FRAMES);
-        lock_guard l(&g_mtx);
-        g_voice.seconds = encoder->seconds();
-        if (g_voice.stop) break;
-    }
-    audio_in_close(handle);
-    return problem;
-}
-
-static void *record_thread(void *) {
-    voice_encoder *encoder = nullptr;
-    const char *problem = record_voice(encoder);
-    bool saved = false;
-    if (encoder && encoder->seconds() > 0) {
-        std::string data = encoder->finish();
-        FILE *f = fopen(VOICE_PATH, "wb");
-        saved = f && fwrite(data.data(), 1, data.size(), f) == data.size();
-        if (f && fclose(f) != 0) saved = false;
-        if (!saved) problem = "Can't save the recording.";
-    }
-    lock_guard l(&g_mtx);
-    g_voice.active = false;
-    g_voice.ready = saved;
-    g_voice.problem = problem;
-    if (saved) g_voice.waveform = encoder->waveform();
-    delete encoder;
-    return NULL;
-}
-
-extern "C" int stream_voice_record(char **out) {
-    char *ignored = NULL;
-    stream_sound_stop(&ignored);
-    free(ignored);
-    {
-        lock_guard l(&g_mtx);
-        if (g_voice.active) return chat_reply_error(out, 409, "Already recording.");
-        g_voice.active = true;
-        g_voice.stop = g_voice.ready = false;
-        g_voice.seconds = 0;
-        g_voice.problem = "";
-    }
-    if (!start_thread(record_thread, NULL)) {
-        lock_guard l(&g_mtx);
-        g_voice.active = false;
-        return chat_reply_error(out, 500, "Can't start recording.");
-    }
-    return stream_sound_status(out);
-}
-
-extern "C" int stream_voice_stop(char **out) {
-    {
-        lock_guard l(&g_mtx);
-        g_voice.stop = true;
-    }
-    return stream_sound_status(out);
-}
-
-extern "C" int stream_voice_send(const char *channel_id, const char *reply_to, char **out) {
-    voice_note note;
-    {
-        lock_guard l(&g_mtx);
-        if (!g_voice.ready) return chat_reply_error(out, 400, "Record something first.");
-        note = {VOICE_PATH, g_voice.waveform, g_voice.seconds};
-    }
-    return upload_voice(channel_id, reply_to, note, out);
-}
-
 extern "C" int stream_sound_status(char **out) {
     lock_guard l(&g_mtx);
     return chat_reply(out, 200, {
         {"ok", true},
         {"play", {{"url", g_play.url}, {"state", g_play.state}, {"position", g_play.position},
                   {"duration", g_play.duration}, {"problem", g_play.problem}}},
-        {"voice", {{"active", g_voice.active}, {"ready", g_voice.ready}, {"seconds", g_voice.seconds},
-                   {"problem", g_voice.problem}}},
     });
 }

@@ -103,8 +103,6 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Connection: close\r\n\r\n",
         code, code == 200 ? "OK" : (code == 204 ? "No Content" : "Bad Request"), ctype, blen);
     send(fd, hdr, (size_t)hlen, 0);
@@ -170,6 +168,35 @@ static int has_action(const char *req, const char *action) {
     snprintf(line, sizeof(line), "\r\nX-DNG-Action: %s", action);
     const char *hit = strcasestr(req, line), *end = strstr(req, "\r\n\r\n");
     return hit && (!end || hit < end);
+}
+
+/* Copies a header's value, or "" when the request doesn't have it. */
+static void get_header(const char *req, const char *name, char *out, size_t cap) {
+    char line[32];
+    snprintf(line, sizeof(line), "\r\n%s: ", name);
+    const char *v = strcasestr(req, line), *end = strstr(req, "\r\n\r\n");
+    out[0] = '\0';
+    if (v && (!end || v < end)) snprintf(out, cap, "%.*s", (int)strcspn(v + strlen(line), "\r\n"), v + strlen(line));
+}
+
+/* Browsers name the page a request comes from. Only our own may use the API. */
+static int from_other_site(const char *req) {
+    char origin[128], host[96], own[112];
+    get_header(req, "Origin", origin, sizeof(origin));
+    get_header(req, "Host", host, sizeof(host));
+    snprintf(own, sizeof(own), "http://%s", host);
+    return origin[0] && strcmp(origin, own) != 0;
+}
+
+/* These have to be POST, since browsers leave Origin out of plain GETs. */
+static int changes_state(const char *path) {
+    static const char *const ACTIONS[] = {
+        "/api/toggle", "/api/preset", "/api/start", "/api/stop", "/api/vc/", "/api/vc_cmd/ack",
+    };
+    for (size_t i = 0; i < sizeof(ACTIONS) / sizeof(ACTIONS[0]); i++) {
+        if (strncmp(path, ACTIONS[i], strlen(ACTIONS[i])) == 0) return 1;
+    }
+    return 0;
 }
 
 struct chat_request {
@@ -241,9 +268,6 @@ static void *chat_thread(void *arg) {
     else if (strcmp(path, "/api/chat/sound") == 0) status = stream_sound_status(&out);
     else if (post && strcmp(path, "/api/chat/sound_play") == 0) status = stream_sound_play(body, &out);
     else if (post && strcmp(path, "/api/chat/sound_stop") == 0) status = stream_sound_stop(&out);
-    else if (post && strcmp(path, "/api/chat/voice_record") == 0) status = stream_voice_record(&out);
-    else if (post && strcmp(path, "/api/chat/voice_stop") == 0) status = stream_voice_stop(&out);
-    else if (post && strncmp(path, "/api/chat/voice_send?", 21) == 0) status = stream_voice_send(channel, message, &out);
     else if (post && strncmp(path, "/api/chat/react?", 16) == 0)
         status = stream_chat_react(channel, message, emoji, emoji_id, (int)parse_qparam(path, "on", 1), &out);
 
@@ -288,8 +312,9 @@ static void handle_client(int cfd) {
         return;
     }
 
-    if (strcmp(method, "OPTIONS") == 0) {
-        send_http(cfd, 204, "text/plain", "", 0);
+    if (from_other_site(req) || (changes_state(path) && strcmp(method, "POST") != 0)) {
+        slog("[http] refused %s %s\n", method, path);
+        send_http(cfd, 403, "application/json", "{\"ok\":false}", 12);
     } else if (strcmp(path, "/api/noop") == 0) {
         send_http(cfd, 200, "application/json", "{}", 2);
     } else if (strcmp(path, "/") == 0 || strncmp(path, "/index", 6) == 0) {
@@ -313,7 +338,6 @@ static void handle_client(int cfd) {
                     "Content-Type: text/plain; charset=utf-8\r\n"
                     "Content-Disposition: attachment; filename=\"discord-ng.log\"\r\n"
                     "Content-Length: %zu\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n", got);
                 send(cfd, hdr, (size_t)hlen, 0);
                 size_t sent = 0;

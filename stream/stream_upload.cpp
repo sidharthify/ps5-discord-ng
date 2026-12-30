@@ -24,7 +24,6 @@ using json = nlohmann::json;
 #endif
 #define MAX_DEPTH 4
 #define MAX_FILES 200
-#define VOICE_MESSAGE_FLAG (1 << 13)
 
 static const struct { const char *place, *dir; } ROOTS[] = {
     {"Uploads folder", UPLOAD_DROP_DIR},
@@ -46,7 +45,7 @@ struct media_file {
 
 struct upload_job {
     std::string channel, reply_to, path, name, token;
-    json message, attachment;
+    json message;
     uint64_t size;
 };
 
@@ -124,11 +123,8 @@ static std::string run_upload(const upload_job &job) {
     if (g_cancel) return "Upload cancelled.";
     if (status != 200) return "The upload was interrupted. Try again.";
 
-    json message = job.message, attachment = job.attachment;
-    attachment["id"] = "0";
-    attachment["filename"] = job.name;
-    attachment["uploaded_filename"] = stored;
-    message["attachments"] = json::array({attachment});
+    json message = job.message;
+    message["attachments"] = json::array({{{"id", "0"}, {"filename", job.name}, {"uploaded_filename", stored}}});
     status = chat_post_message(job.channel, job.reply_to, job.token, message);
     return status == 200 ? "" : chat_error_text(status);
 }
@@ -143,17 +139,6 @@ static void *upload_thread(void *arg) {
     g_error = error;
     pthread_mutex_unlock(&g_mtx);
     return NULL;
-}
-
-static std::string base64(const std::string &in) {
-    static const char ABC[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    for (size_t i = 0; i < in.size(); i += 3) {
-        uint32_t v = 0;
-        for (size_t k = 0; k < 3; k++) v = v << 8 | (i + k < in.size() ? (unsigned char)in[i + k] : 0);
-        for (size_t k = 0; k < 4; k++) out += i + k <= in.size() ? ABC[v >> (18 - 6 * k) & 63] : '=';
-    }
-    return out;
 }
 
 static int start_upload(upload_job &job, const char *channel_id, const char *reply_to, char **out) {
@@ -198,19 +183,6 @@ extern "C" int stream_upload_start(const char *channel_id, const char *reply_to,
     if (file == files.end()) return chat_reply_error(out, 404, "This file is gone.");
     job.message = {{"content", chat_str(req, "content")}};
     job.size = file->size;
-    return start_upload(job, channel_id, reply_to, out);
-}
-
-int upload_voice(const char *channel_id, const char *reply_to, const voice_note &note, char **out) {
-    upload_job job;
-    struct stat st;
-    int status = chat_check_send(channel_id, job.token, out);
-    if (status != 200) return status;
-    if (stat(note.path.c_str(), &st) != 0) return chat_reply_error(out, 404, "The recording is gone.");
-    job.path = note.path;
-    job.message = {{"flags", VOICE_MESSAGE_FLAG}};
-    job.attachment = {{"duration_secs", note.seconds}, {"waveform", base64(note.waveform)}};
-    job.size = (uint64_t)st.st_size;
     return start_upload(job, channel_id, reply_to, out);
 }
 

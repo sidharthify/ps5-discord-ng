@@ -41,9 +41,6 @@ for f in stream_gw stream_chat stream_upload stream_sound audio_codec; do
     OBJS+=("$BUILD/$f.o")
 done
 
-"$CC" -fPIC -nostdlib -c "$ROOT/stubs/libSceAudioIn.c" -o "$BUILD/libSceAudioIn.o"
-"$PS5_PAYLOAD_SDK/bin/ld.lld" -m elf_x86_64 -shared -soname libSceAudioIn.sprx "$BUILD/libSceAudioIn.o" -o "$BUILD/libSceAudioIn.so"
-
 # Route every SDK kernel read/write entry point through kmem_lock.c (see kmem_lock.h).
 KMEM_WRAP=""
 for s in mdbg_copyout kernel_proc_copyin kernel_get_vmem_protection kernel_set_vmem_protection \
@@ -62,7 +59,7 @@ done
     "$PREFIX/lib/libopus.a" \
     "$PREFIX/lib/libssl.a" \
     "$PREFIX/lib/libcrypto.a" \
-    -L"$BUILD" -lSceAudioIn -lSceAudioOut -lSceUserService -lpthread -lkernel_sys \
+    -lSceAudioOut -lpthread -lkernel_sys \
     -o "$OUT/ps5-discord-ng.elf"
 
 strip --strip-debug "$OUT/ps5-discord-ng.elf"
