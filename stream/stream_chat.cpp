@@ -23,6 +23,8 @@ using json = nlohmann::json;
 #define RATE_LIMIT_MS    10000u
 #define THUMB_W          640.0
 #define THUMB_H          360.0
+#define FULL_W           1920.0
+#define FULL_H           1080.0
 
 #define PERM_ADMIN        (1ull << 3)
 #define PERM_VIEW         (1ull << 10)
@@ -175,20 +177,24 @@ static std::string readable_text(const std::string &raw, const json &mentions) {
     return out;
 }
 
+/* A copy of an attachment that Discord scales down to fit max_w x max_h. */
+static json scaled(const std::string &url, int w, int h, double max_w, double max_h, const char *format) {
+    double scale = std::min({1.0, max_w / w, max_h / h});
+    int sw = std::max(1, (int)(w * scale)), sh = std::max(1, (int)(h * scale));
+    return {{"w", sw}, {"h", sh},
+            {"url", url + (url.find('?') == std::string::npos ? "?" : "&") + format +
+                    "width=" + std::to_string(sw) + "&height=" + std::to_string(sh)}};
+}
+
 static json parse_attachment(const json &a) {
     std::string mime = chat_str(a, "content_type"), url = chat_str(a, "proxy_url");
     std::string kind = mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video" : "file";
-    json m = {{"kind", kind}, {"name", chat_str(a, "filename")}, {"url", url}};
+    json m = {{"kind", kind}, {"name", chat_str(a, "filename")}};
     int w = num(a, "width", 0), h = num(a, "height", 0);
     if (kind == "file" || url.empty() || w <= 0 || h <= 0) return m;
 
-    double scale = std::min({1.0, THUMB_W / w, THUMB_H / h});
-    int tw = std::max(1, (int)(w * scale)), th = std::max(1, (int)(h * scale));
-    m["w"] = tw;
-    m["h"] = th;
-    m["thumb"] = url + (url.find('?') == std::string::npos ? "?" : "&") +
-                 (kind == "video" ? "format=jpeg&" : "") +
-                 "width=" + std::to_string(tw) + "&height=" + std::to_string(th);
+    m["thumb"] = scaled(url, w, h, THUMB_W, THUMB_H, kind == "video" ? "format=jpeg&" : "");
+    if (kind == "image") m["full"] = scaled(url, w, h, FULL_W, FULL_H, "");
     return m;
 }
 

@@ -75,7 +75,7 @@
     const R = findExport(req, (e) => typeof e.useState === 'function' && typeof e.useEffect === 'function');
     const J = findExport(req, (e) => typeof e.jsx === 'function' && typeof e.jsxs === 'function');
     const RN = req(0);
-    const parts = ['View', 'Text', 'Image', 'Button', 'TextInput', 'ListViewPS', 'FocusLayerPS', 'ActivityIndicator'];
+    const parts = ['View', 'Text', 'Image', 'Button', 'TextInput', 'ListViewPS', 'FocusLayerPS', 'ActivityIndicator', 'Modal'];
     if (!R || !J || !RN || !parts.every((p) => RN[p])) return Original;
 
     const sizes = RN.FontSizePS || {};
@@ -89,7 +89,9 @@
       message: {flexDirection: 'row', paddingHorizontal: 24, paddingVertical: 12},
       avatar: {width: 40, height: 40, borderRadius: 20, marginRight: 16, backgroundColor: 'rgba(255,255,255,0.15)'},
       small: {opacity: 0.7, fontSize: sizes.SizeXSmall},
-      media: {marginTop: 8, borderRadius: 8},
+      media: {marginTop: 8, alignSelf: 'flex-start'},
+      rounded: {borderRadius: 8},
+      viewer: {width: 1920, height: 1080, alignItems: 'center', justifyContent: 'center', backgroundColor: '#000'},
       center: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 56},
       button: {width: 416, alignSelf: 'center', marginTop: 24, marginBottom: 32},
       footer: {marginHorizontal: 24, marginVertical: 16},
@@ -169,25 +171,45 @@
     function Media(props) {
       const m = props.media;
       if (!m.thumb) return text(m.name, S.small, 1);
-      return h(RN.View, {children: [
-        h(RN.Image, {source: {uri: m.thumb}, style: [S.media, {width: m.w * 0.8, height: m.h * 0.8}]}, 'image'),
-        m.kind === 'video' && h(RN.Text, {children: 'Video', style: S.small}, 'label'),
-      ]});
+      const size = {width: m.thumb.w * 0.8, height: m.thumb.h * 0.8};
+      return h(RN.View, {
+        focusable: !!m.full, style: S.media, accessibilityLabel: m.name, onPress: m.full && props.onOpen,
+        children: [
+          h(RN.Image, {source: {uri: m.thumb.url}, style: [S.rounded, size]}, 'image'),
+          m.kind === 'video' && h(RN.Text, {children: 'Video', style: S.small}, 'label'),
+        ],
+      });
+    }
+
+    function Viewer(props) {
+      const {url, w, h: height} = props.image;
+      return h(RN.Modal, {visible: true, onRequestClose: props.onClose, children: h(RN.FocusLayerPS, {
+        name: 'dng-viewer', style: S.viewer, onBackKeyDown: props.onClose,
+        children: h(RN.View, {
+          focusable: true, accessibilityLabel: 'Close image', onPress: props.onClose,
+          children: h(RN.Image, {source: {uri: url}, style: {width: w, height}, resizeMode: 'contain'}),
+        }),
+      })});
     }
 
     function Message(props) {
       const m = props.message;
       const label = m.author + ' · ' + clock(m.time) + (props.replying ? ' · replying' : '');
       return h(RN.View, {
-        focusable: true, style: S.message, accessibilityLabel: m.author + ', ' + m.text, onPress: props.onPress,
+        style: S.message,
         children: [
           m.avatar
             ? h(RN.Image, {source: {uri: m.avatar}, style: S.avatar}, 'avatar')
             : h(RN.View, {style: S.avatar}, 'avatar'),
           h(RN.View, {style: S.fill, children: [
-            h(RN.Text, {children: label, style: S.small, numberOfLines: 1}, 'author'),
-            m.text !== '' && h(RN.Text, {children: m.text}, 'text'),
-          ].concat(m.media.map((media, i) => h(Media, {media}, 'media' + i)))}, 'body'),
+            h(RN.View, {
+              focusable: true, accessibilityLabel: m.author + ', ' + m.text, onPress: props.onPress,
+              children: [
+                h(RN.Text, {children: label, style: S.small, numberOfLines: 1}, 'author'),
+                m.text !== '' && h(RN.Text, {children: m.text}, 'text'),
+              ],
+            }, 'message'),
+          ].concat(m.media.map((media, i) => h(Media, {media, onOpen: () => props.onOpen(media.full)}, 'media' + i)))}, 'body'),
         ],
       });
     }
@@ -233,6 +255,7 @@
       const [messages, setMessages] = R.useState(null);
       const [error, setError] = R.useState('');
       const [replyTo, setReplyTo] = R.useState(null);
+      const [image, setImage] = R.useState(null);
       const refresh = R.useRef(null);
       R.useEffect(() => {
         let alive = true;
@@ -265,7 +288,7 @@
       const rows = R.useMemo(() => (messages || []).map((m) => (
         {id: m.id, message: m, replying: m.id === replyId})), [messages, replyId]);
       const renderRow = (row) => h(Message, {
-        message: row.message, replying: row.replying,
+        message: row.message, replying: row.replying, onOpen: setImage,
         onPress: () => !readOnly && setReplyTo(row.replying ? null : row.message),
       });
 
@@ -281,7 +304,8 @@
             refresh.current();
           },
         }, 'footer');
-      return h(Page, {title, onBack: props.onBack, children: [body, footer]});
+      const viewer = image && h(Viewer, {image, onClose: () => setImage(null)}, 'viewer');
+      return h(Page, {title, onBack: props.onBack, children: [body, footer, viewer]});
     }
 
     /* The stack is the path of views opened from Sony's page, which stays at
