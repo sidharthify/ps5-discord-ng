@@ -92,20 +92,6 @@
     return isNaN(d) ? '' : pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
 
-  /* Plain images don't animate. The component that does belongs to PSN chat,
-   * which isn't loaded until its screens are. */
-  function findGifComponent(req) {
-    const find = () => findExport(req, (e) => e.AnimationImage);
-    try {
-      const cards = find() ? null : findExport(req, (e) => e.ActionCardChat && e.ActionCardChat.load);
-      if (cards) cards.ActionCardChat.load().default.ChatScreen.getScreen();
-    } catch (e) {
-      return null;
-    }
-    const owner = find();
-    return owner && owner.AnimationImage;
-  }
-
   function buildScreen(req, Original) {
     const R = findExport(req, (e) => typeof e.useState === 'function' && typeof e.useEffect === 'function');
     const J = findExport(req, (e) => typeof e.jsx === 'function' && typeof e.jsxs === 'function');
@@ -113,7 +99,6 @@
     const parts = ['View', 'Text', 'Image', 'Button', 'TextInput', 'ListViewPS', 'FocusLayerPS', 'ActivityIndicator', 'Modal'];
     if (!R || !J || !RN || !parts.every((p) => RN[p])) return Original;
 
-    const GIF = findGifComponent(req);
     const sizes = RN.FontSizePS || {};
     const S = {
       fill: {flex: 1},
@@ -129,6 +114,9 @@
       rounded: {borderRadius: 8},
       overlay: {width: 1920, height: 1080, alignItems: 'center', justifyContent: 'center'},
       dark: {backgroundColor: '#000'},
+      fullScreen: {width: 1920, height: 1080},
+      viewerNote: {position: 'absolute', bottom: 64, width: 1920, alignItems: 'center'},
+      card: {padding: 16, borderRadius: 8, backgroundColor: 'rgba(255,255,255,0.1)'},
       dim: {backgroundColor: 'rgba(0,0,0,0.7)'},
       panel: {width: 720, maxHeight: 800, paddingVertical: 32, borderRadius: 16, backgroundColor: '#1f2126'},
       emojiRow: {flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: 24, marginBottom: 16},
@@ -246,28 +234,73 @@
       return h(Page, {title: guild ? guild.name : 'Discord', onBack: props.onBack, children: [body]});
     }
 
+    /* The decode mode is what makes an image animate. Shows the still preview
+     * if the GIF can't be loaded. */
+    function Gif(props) {
+      const [failed, setFailed] = R.useState(false);
+      const {gif, thumb} = props.media;
+      const source = failed ? {uri: thumb.url} : {uri: gif, cache: 'reload', animationDecodeMode: 'progressiveDecode'};
+      return h(RN.Image, {source, style: props.style, resizeMode: 'contain', onError: () => setFailed(true)});
+    }
+
     function Media(props) {
       const m = props.media;
-      if (!m.thumb) return text(m.name, S.small, 1);
-      const style = [S.rounded, {width: m.thumb.w * 0.8, height: m.thumb.h * 0.8}];
-      const animated = m.gif && GIF;
+      const style = m.thumb && [S.rounded, {width: m.thumb.w * 0.8, height: m.thumb.h * 0.8}];
+      const preview = m.gif ? h(Gif, {media: m, style}, 'gif') : h(RN.Image, {source: {uri: m.thumb && m.thumb.url}, style}, 'image');
+      const canOpen = !!(m.full || m.gif || m.video);
+      const labels = {
+        video: ['Video, press to play'],
+        file: [m.name],
+        link: [m.site, m.name, m.about],
+      }[m.kind] || [];
       return h(RN.View, {
-        focusable: !!(m.full || animated), style: S.media, accessibilityLabel: m.name, onPress: m.full && props.onOpen,
+        focusable: canOpen, style: [S.media, m.kind === 'link' && S.card], accessibilityLabel: m.name,
+        onPress: canOpen ? () => props.onOpen(m) : undefined,
+        children: labels.filter((l) => l).map((l, i) => (
+          h(RN.Text, {children: l, style: l === m.name && m.kind === 'link' ? null : S.small, numberOfLines: 2}, 'label' + i)
+        )).concat(m.thumb ? preview : []),
+      });
+    }
+
+    function VideoPlayer(props) {
+      const [paused, setPaused] = R.useState(false);
+      const [status, setStatus] = R.useState('Loading\u2026');
+      const video = R.useRef(null);
+      const ended = R.useRef(false);
+      const toggle = () => {
+        if (ended.current && video.current) video.current.seek(0);
+        setPaused(!paused && !ended.current);
+        ended.current = false;
+      };
+      const fail = (e) => setStatus('Can\'t play this video. ' + JSON.stringify(e || {}).slice(0, 200));
+      if (!RN.VideoPS) return h(RN.Text, {children: 'Videos can\'t be played on this firmware.'});
+      return h(RN.View, {
+        focusable: true, style: S.fullScreen, accessibilityLabel: 'Play or pause', onPress: toggle,
         children: [
-          animated
-            ? h(GIF, {source: {uri: m.gif}, style, resizeMode: 'contain', imageAnimationDecodeMode: 'progressiveDecode'}, 'gif')
-            : h(RN.Image, {source: {uri: m.thumb.url}, style}, 'image'),
-          m.kind === 'video' && h(RN.Text, {children: 'Video', style: S.small}, 'label'),
+          h(RN.VideoPS, {
+            ref: video, style: S.fullScreen, source: {source: props.url, coreResourceType: 'fullHD', autoLoad: true},
+            resizeMode: 'contain', paused, rate: 1, volume: 1, muted: false,
+            onStartPlaying: () => setStatus(''), onError: fail,
+            onEnd: () => {
+              ended.current = true;
+            },
+          }, 'video'),
+          (paused || status !== '') && h(RN.View, {style: S.viewerNote, children: text(status || 'Paused', null, 3)}, 'note'),
         ],
       });
     }
 
     function Viewer(props) {
-      const {url, w, h: height} = props.image;
-      return h(Overlay, {name: 'dng-viewer', style: S.dark, onClose: props.onClose, children: h(RN.View, {
-        focusable: true, accessibilityLabel: 'Close image', onPress: props.onClose,
-        children: h(RN.Image, {source: {uri: url}, style: {width: w, height}, resizeMode: 'contain'}),
-      })});
+      const m = props.media;
+      let body = null;
+      if (m.video) body = h(VideoPlayer, {url: m.video});
+      else body = h(RN.View, {
+        focusable: true, accessibilityLabel: 'Close', onPress: props.onClose,
+        children: m.gif
+          ? h(Gif, {media: m, style: S.fullScreen})
+          : h(RN.Image, {source: {uri: m.full.url}, style: {width: m.full.w, height: m.full.h}, resizeMode: 'contain'}),
+      });
+      return h(Overlay, {name: 'dng-viewer', style: S.dark, onClose: props.onClose, children: body});
     }
 
     function Emoji(props) {
@@ -333,7 +366,7 @@
               ],
             }, 'message'),
           ].concat(
-            m.media.map((media, i) => h(Media, {media, onOpen: () => props.onOpen(media.full)}, 'media' + i)),
+            m.media.map((media, i) => h(Media, {media, onOpen: props.onOpen}, 'media' + i)),
             m.reactions.length ? h(Reactions, {reactions: m.reactions}, 'reactions') : []
           )}, 'body'),
         ],
@@ -460,7 +493,7 @@
       };
       const renderRow = (row) => h(Message, {
         message: row.message, replying: row.replying,
-        onOpen: (image) => setOverlay({image}), onPress: () => setOverlay({menu: row.message}),
+        onOpen: (media) => setOverlay({media}), onPress: () => setOverlay({menu: row.message}),
       });
 
       let body = h(List, {name: 'dng-messages', rows, renderRow, startAtEnd: true, onNearTop: loadOlder}, 'list');
@@ -479,7 +512,7 @@
         }, 'footer');
 
       let top = null;
-      if (overlay && overlay.image) top = h(Viewer, {image: overlay.image, onClose: close}, 'viewer');
+      if (overlay && overlay.media) top = h(Viewer, {media: overlay.media, onClose: close}, 'viewer');
       else if (overlay && overlay.pings) top = h(PingList, {people, onPick: closeThen(ping), onClose: close}, 'pings');
       else if (overlay) {
         const message = overlay.menu;
