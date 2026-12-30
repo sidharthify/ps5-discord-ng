@@ -193,6 +193,7 @@ static json parse_attachment(const json &a) {
     bool gif = mime == "image/gif";
     std::string kind = gif ? "gif" : mime.rfind("image/", 0) == 0 ? "image" : mime.rfind("video/", 0) == 0 ? "video" : "file";
     json m = {{"kind", kind}, {"name", chat_str(a, "filename")}};
+    if (kind == "video") m["video"] = chat_str(a, "url");
     int w = num(a, "width", 0), h = num(a, "height", 0);
     if (kind == "file" || url.empty() || w <= 0 || h <= 0) return m;
 
@@ -217,22 +218,49 @@ static std::string gif_from_mp4(std::string url) {
     return url.find("giphy.com/") != std::string::npos ? url : "";
 }
 
-/* Linked pictures and GIFs. Returns null for every other kind of embed. */
-static json parse_embed(const json &e) {
-    std::string type = chat_str(e, "type"), link = chat_str(e, "url");
-    if ((type != "gifv" && type != "image") || !e.contains("thumbnail")) return nullptr;
-    const json &t = e["thumbnail"];
-    std::string url = chat_str(t, "proxy_url");
-    int w = t.is_object() ? num(t, "width", 0) : 0, h = t.is_object() ? num(t, "height", 0) : 0;
-    if (url.empty() || w <= 0 || h <= 0) return nullptr;
+struct embed_image {
+    std::string url;
+    int w, h;
+};
 
-    std::string path = link.substr(0, link.find('?')), gif;
-    if (type == "gifv" && e.contains("video")) gif = gif_from_mp4(chat_str(e["video"], "url"));
-    else if (replace_suffix(path, ".gif", "")) gif = url;
-    json m = {{"kind", type == "gifv" || !gif.empty() ? "gif" : "image"}, {"name", link},
-              {"thumb", scaled(url, w, h, THUMB_W, THUMB_H, "format=png&")}};
-    if (!gif.empty()) m["gif"] = gif;
-    else if (type == "image") m["full"] = scaled(url, w, h, FULL_W, FULL_H, "");
+static embed_image find_image(const json &e, const char *key) {
+    if (!e.is_object() || !e.contains(key) || !e[key].is_object()) return {"", 0, 0};
+    const json &i = e[key];
+    embed_image out = {chat_str(i, "proxy_url"), num(i, "width", 0), num(i, "height", 0)};
+    if (out.w <= 0 || out.h <= 0) out.url = "";
+    return out;
+}
+
+/* Linked GIFs, pictures and videos look like uploads. Any other link with a
+ * title becomes a card. Returns null when there is nothing to show. */
+static json parse_embed(const json &e) {
+    std::string type = chat_str(e, "type"), link = chat_str(e, "url"), title = chat_str(e, "title");
+    embed_image image = find_image(e, "thumbnail"), video = find_image(e, "video");
+    if (image.url.empty()) image = find_image(e, "image");
+    json m = {{"kind", "link"}, {"name", title}};
+
+    if (type == "gifv" || type == "image") {
+        std::string path = link.substr(0, link.find('?')), gif;
+        if (type == "gifv" && e.contains("video")) gif = gif_from_mp4(chat_str(e["video"], "url"));
+        else if (replace_suffix(path, ".gif", "")) gif = image.url;
+        m = {{"kind", type == "gifv" || !gif.empty() ? "gif" : "image"}, {"name", link}};
+        if (!gif.empty()) m["gif"] = gif;
+    } else if (type == "video" && !video.url.empty()) {
+        m = {{"kind", "video"}, {"name", link}, {"video", video.url}};
+        if (image.url.empty()) {
+            m["thumb"] = scaled(video.url, video.w, video.h, THUMB_W, THUMB_H, "format=jpeg&");
+            return m;
+        }
+    } else if (title.empty()) {
+        return nullptr;
+    } else {
+        m["site"] = e.contains("provider") ? chat_str(e["provider"], "name") : "";
+        m["about"] = chat_str(e, "description");
+    }
+
+    if (image.url.empty()) return m["kind"] == "link" ? m : json();
+    m["thumb"] = scaled(image.url, image.w, image.h, THUMB_W, THUMB_H, m.contains("gif") ? "format=png&" : "");
+    if (m["kind"] == "image" || m["kind"] == "link") m["full"] = scaled(image.url, image.w, image.h, FULL_W, FULL_H, "");
     return m;
 }
 
@@ -266,7 +294,8 @@ chat_message chat_parse_message(const json &d) {
     for (const json &e : list(d, "embeds")) {
         json media = parse_embed(e);
         if (media.is_null()) continue;
-        if (m.text == chat_str(e, "url")) m.text = "";
+        bool only_link = m.text.rfind("http", 0) == 0 && m.text.find_first_of(" \n") == std::string::npos;
+        if (only_link && media["kind"] != "link") m.text = "";
         m.media.push_back(media);
     }
     if (!m.text.empty() || !m.media.empty()) return m;
