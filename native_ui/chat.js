@@ -11,6 +11,7 @@
   const POLL_MS = 1500;
   const MAX_LENGTH = 2000;
   const NEAR_TOP = 3;
+  const GIFS_PER_ROW = 4;
   const REACTIONS = ['\ud83d\udc4d', '\u2764\ufe0f', '\ud83d\ude02', '\ud83d\ude2e', '\ud83d\ude22', '\ud83d\udd25', '\ud83d\udc40', '\ud83c\udf89'];
 
   /* Calls visit with each loaded module's exports and their default export. */
@@ -129,8 +130,14 @@
       button: {width: 416, alignSelf: 'center', marginTop: 24, marginBottom: 32},
       footer: {marginHorizontal: 24, marginVertical: 16},
       inputRow: {flexDirection: 'row', alignItems: 'center'},
-      input: {width: 508, minHeight: 72, marginRight: 16},
-      ping: {width: 80},
+      input: {width: 396, minHeight: 72, marginRight: 16},
+      ping: {width: 72, marginRight: 8},
+      gifButton: {width: 104},
+      gifPanel: {width: 1200, height: 900},
+      gifList: {width: 1136},
+      gifRow: {flexDirection: 'row', paddingVertical: 8},
+      gifTile: {width: 264, height: 184, marginRight: 16, alignItems: 'center', justifyContent: 'center'},
+      gifSearch: {width: 1136, minHeight: 72, alignSelf: 'center', marginBottom: 16},
     };
 
     const h = (type, props, key) => (Array.isArray(props.children) ? J.jsxs : J.jsx)(type, props, key);
@@ -171,7 +178,7 @@
         else if (focus.current.moved && props.onNearTop) props.onNearTop();
       };
       return h(RN.ListViewPS, {
-        ref: list, name: props.name, style: S.list, dataSource: data, renderRow: props.renderRow, onFocusItemChanged,
+        ref: list, name: props.name, style: [S.list, props.style], dataSource: data, renderRow: props.renderRow, onFocusItemChanged,
         rowItemFocusable: false, showSeparator: false, edgeFading: true, bottomMarginUnderBottomItem: 16,
       });
     }
@@ -239,7 +246,7 @@
     function Gif(props) {
       const [failed, setFailed] = R.useState(false);
       const {gif, thumb} = props.media;
-      const source = failed ? {uri: thumb.url} : {uri: gif, cache: 'reload', animationDecodeMode: 'progressiveDecode'};
+      const source = failed && thumb ? {uri: thumb.url} : {uri: gif, cache: 'reload', animationDecodeMode: 'progressiveDecode'};
       return h(RN.Image, {source, style: props.style, resizeMode: 'contain', onError: () => setFailed(true)});
     }
 
@@ -250,6 +257,7 @@
       const canOpen = !!(m.full || m.gif || m.video);
       const labels = {
         video: ['Video, press to play'],
+        gif: [m.video && 'GIF, press to play'],
         file: [m.name],
         link: [m.site, m.name, m.about],
       }[m.kind] || [];
@@ -279,7 +287,7 @@
         children: [
           h(RN.VideoPS, {
             ref: video, style: S.fullScreen, source: {source: props.url, coreResourceType: 'fullHD', autoLoad: true},
-            resizeMode: 'contain', paused, rate: 1, volume: 1, muted: false,
+            resizeMode: 'contain', paused, rate: 1, volume: 1, muted: false, repeat: props.loop,
             onStartPlaying: () => setStatus(''), onError: fail,
             onEnd: () => {
               ended.current = true;
@@ -293,7 +301,7 @@
     function Viewer(props) {
       const m = props.media;
       let body = null;
-      if (m.video) body = h(VideoPlayer, {url: m.video});
+      if (m.video) body = h(VideoPlayer, {url: m.video, loop: m.kind === 'gif'});
       else body = h(RN.View, {
         focusable: true, accessibilityLabel: 'Close', onPress: props.onClose,
         children: m.gif
@@ -337,6 +345,54 @@
       })});
     }
 
+    function GifPanel(props) {
+      const [query, setQuery] = R.useState('');
+      const [gifs, setGifs] = R.useState(null);
+      const [error, setError] = R.useState('');
+      const wanted = R.useRef('');
+      const search = (q) => {
+        wanted.current = q;
+        setGifs(null);
+        setError('');
+        const current = (action) => (value) => {
+          if (wanted.current === q) action(value);
+        };
+        request('gifs?q=' + encodeURIComponent(q)).then(
+          current((j) => setGifs(j.gifs)), current((e) => setError(errorText(e))));
+      };
+      R.useEffect(() => {
+        search('');
+        return () => {
+          wanted.current = null;
+        };
+      }, []);
+      const rows = R.useMemo(() => {
+        const out = [];
+        for (let i = 0; gifs && i < gifs.length; i += GIFS_PER_ROW) out.push({gifs: gifs.slice(i, i + GIFS_PER_ROW)});
+        return out;
+      }, [gifs]);
+      const renderRow = (row) => h(RN.View, {style: S.gifRow, children: row.gifs.map((g) => h(RN.View, {
+        focusable: true, style: S.gifTile, accessibilityLabel: g.title, onPress: () => props.onPick(g),
+        children: h(Gif, {media: g, style: S.gifTile}),
+      }, g.gif))});
+
+      let body = h(List, {name: 'dng-gif-list', style: S.gifList, rows, renderRow}, 'list');
+      if (error) body = h(Notice, {message: error, onRetry: () => search(wanted.current)}, 'error');
+      else if (!gifs) body = h(Loading, {}, 'loading');
+      else if (!gifs.length) body = h(Notice, {message: 'No GIFs found. Try another search.'}, 'empty');
+      return h(Overlay, {name: 'dng-gifs', style: S.dim, onClose: props.onClose, children: h(RN.View, {
+        style: [S.panel, S.gifPanel],
+        children: [
+          h(RN.TextInput, {
+            name: 'dng-gif-search', style: S.gifSearch, value: query, placeholder: 'Search GIFs', returnKeyType: 'search',
+            accessibilityLabel: 'Search GIFs', onChangeText: setQuery,
+            onSubmitEditing: (e) => search(((e && e.nativeEvent && e.nativeEvent.text) || query).trim()),
+          }, 'search'),
+          body,
+        ],
+      })});
+    }
+
     function PingList(props) {
       const renderRow = (p) => h(Row, {title: p.author, onPress: () => props.onPick(p)});
       return h(Overlay, {name: 'dng-pings', style: S.dim, onClose: props.onClose, children: h(RN.View, {
@@ -376,11 +432,10 @@
     function Composer(props) {
       const {draft, setDraft} = props;
       const [status, setStatus] = R.useState('');
+      const [panel, setPanel] = R.useState(false);
       const busy = R.useRef(false);
       const latest = useLatest(draft);
-      const send = () => {
-        const {value, pings} = latest.current;
-        const body = encodePings(value.trim(), pings);
+      const post = (body, onSent) => {
         if (!body || busy.current) return;
         busy.current = true;
         setStatus('Sending\u2026');
@@ -389,10 +444,15 @@
           method: 'POST', body, headers: Object.assign({'Content-Type': 'text/plain; charset=utf-8'}, HEADERS),
         }).then(() => {
           setStatus('');
-          props.onSent();
+          onSent();
         }, (e) => setStatus(errorText(e))).then(() => {
           busy.current = false;
         });
+      };
+      const send = () => post(encodePings(latest.current.value.trim(), latest.current.pings), props.onSent);
+      const sendGif = (gif) => {
+        setPanel(false);
+        post(gif.url, props.onSentGif);
       };
       const placeholder = props.replyTo ? 'Reply to ' + props.replyTo.author : 'Message ' + props.title;
       const note = status || props.notice;
@@ -408,7 +468,9 @@
             onSubmitEditing: send,
           }, 'input'),
           h(RN.Button, {title: '@', style: S.ping, accessibilityLabel: 'Ping someone', onPress: props.onPingList}, 'ping'),
+          h(RN.Button, {title: 'GIF', style: S.gifButton, onPress: () => setPanel(true)}, 'gif'),
         ]}, 'row'),
+        panel && h(GifPanel, {onPick: sendGif, onClose: () => setPanel(false)}, 'panel'),
         note !== '' && h(RN.Text, {children: note, style: S.small}, 'status'),
       ]});
     }
@@ -486,6 +548,10 @@
           return fresh;
         });
       }, [messages]);
+      const sent = () => {
+        setReplyTo(null);
+        refresh.current();
+      };
       const close = () => setOverlay(null);
       const closeThen = (action) => (value) => {
         close();
@@ -506,9 +572,9 @@
           onPingList: () => (people.length ? setOverlay({pings: true}) : setNotice('Nobody else has written here yet.')),
           onSent: () => {
             setDraft(EMPTY_DRAFT);
-            setReplyTo(null);
-            refresh.current();
+            sent();
           },
+          onSentGif: sent,
         }, 'footer');
 
       let top = null;
