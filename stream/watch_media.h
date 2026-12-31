@@ -1,6 +1,8 @@
 #ifndef WATCH_MEDIA_H
 #define WATCH_MEDIA_H
 
+#include "h264_sps.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -58,6 +60,8 @@ public:
     std::string playlist() const;
     /* Empty when the segment is gone or not there yet. */
     std::string segment(uint32_t number) const;
+    /* Size and reference frames of the latest keyframe. */
+    sps_info picture;
 
 private:
     struct entry {

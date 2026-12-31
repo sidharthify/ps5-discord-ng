@@ -138,6 +138,7 @@ private:
     stream_rtp_t *rtp = nullptr;
     frame_assembler frames;
     audio_track sound;
+    sps_info shown;
     uint32_t their_audio = 0, their_video = 0, their_rtx = 0;
     int64_t seq_ack = -1, video_base = -1, audio_base = -1, last_video_pts = 0;
     uint32_t video_first = 0, audio_first = 0;
@@ -331,10 +332,16 @@ std::string watch_session::watch() {
     while (problem.empty()) {
         uint64_t now = now_ms();
         bool ready;
+        sps_info picture;
         {
             lock_guard l(&g_mtx);
             if (g_watch.id != req.id) return "";
             ready = hls->ready();
+            picture = hls->picture;
+        }
+        if (picture.width != shown.width || picture.height != shown.height || picture.refs != shown.refs) {
+            shown = picture;
+            slog("[watch] picture %ux%u, %u reference frames, %u kept\n", shown.width, shown.height, shown.refs, shown.refs_kept);
         }
         if (ready) set_state(req.id, "live");
         else if (now - started > 3 * ANSWER_MS) return "No picture came in. The streamer's app may use a format the PS5 can't play.";

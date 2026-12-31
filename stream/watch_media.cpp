@@ -26,7 +26,6 @@ extern "C" {
 #define TS_PACKET       188
 #define SEGMENT_PTS     72000  /* a bit less than the time between keyframes */
 #define LONGEST_PTS     450000
-#define LEVEL_FULL_HD   42
 #define PLAYLIST_LENGTH 6
 #define KEPT_SEGMENTS   12
 #define START_SEGMENTS  3
@@ -217,11 +216,14 @@ void hls_muxer::video(const std::string &annexb, int64_t pts) {
     if (started < 0 ? keyframe : pts - started >= (keyframe ? SEGMENT_PTS : LONGEST_PTS)) cut(pts);
     if (started < 0) return;
 
-    /* Discord declares level 5.2 whatever the size, which the player's Full HD
-     * decoder may refuse. */
     std::string frame = std::string("\0\0\0\1\x09\xf0", 6) + annexb;
     size_t sps = find_nal(frame, NAL_SPS);
-    if (sps != std::string::npos && sps + 3 < frame.size() && (uint8_t)frame[sps + 3] > LEVEL_FULL_HD) frame[sps + 3] = LEVEL_FULL_HD;
+    if (sps != std::string::npos) {
+        size_t end = std::min(frame.find("\0\0\1", sps, 3), frame.size());
+        while (end > sps && frame[end - 1] == 0) end--;
+        std::string nal = frame.substr(sps, end - sps);
+        if (sps_fit_full_hd(nal, &picture)) frame.replace(sps, end - sps, nal);
+    }
     write_pes(PID_VIDEO, 0xe0, frame, pts, true);
 }
 
