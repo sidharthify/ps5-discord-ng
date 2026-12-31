@@ -1,6 +1,8 @@
 #ifndef WATCH_MEDIA_H
 #define WATCH_MEDIA_H
 
+#include "h264_sps.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -47,6 +49,22 @@ private:
     bool lost = false;
 };
 
+/* Places RTP timestamps on our own clock. They can jump, for example when the
+ * streamer's app restarts its encoder, and then they are placed anew. */
+class rtp_clock {
+public:
+    /* One RTP tick is num / den PTS units. */
+    rtp_clock(int64_t num, int64_t den) : num(num), den(den) {}
+
+    /* PTS of a packet that came in at arrived. */
+    int64_t pts(uint32_t ts, int64_t arrived);
+
+private:
+    int64_t num, den;
+    int64_t base = 0, ticks = 0, newest = -1, behind_since = -1;
+    uint32_t last = 0;
+};
+
 /* MPEG-TS segments of about a second and the playlist for them. */
 class hls_muxer {
 public:
@@ -58,6 +76,8 @@ public:
     std::string playlist() const;
     /* Empty when the segment is gone or not there yet. */
     std::string segment(uint32_t number) const;
+    /* Size and reference frames of the latest keyframe. */
+    sps_info picture;
 
 private:
     struct entry {
@@ -90,7 +110,7 @@ public:
     /* Audio that belongs at pts. Writes finished AAC frames to out. */
     void add(const uint8_t *opus, size_t len, int64_t pts, hls_muxer &out);
 
-    /* Fills up to pts with silence. */
+    /* Fills up to pts with silence, or skips there if that is far away. */
     void fill(int64_t pts, hls_muxer &out);
 
 private:

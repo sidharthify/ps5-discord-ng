@@ -28,7 +28,6 @@ using json = nlohmann::json;
 #define KEYFRAME_NOW_MS  500
 #define AUDIO_DELAY_PTS  27000 /* wait this long for sound before filling in silence */
 #define PTS_PER_MS       90
-#define OPUS_TO_PTS(ts)  ((int64_t)(ts) * 15 / 8)
 
 struct streamer {
     std::string guild_id, channel_id, name;
@@ -138,9 +137,11 @@ private:
     stream_rtp_t *rtp = nullptr;
     frame_assembler frames;
     audio_track sound;
+    sps_info shown;
     uint32_t their_audio = 0, their_video = 0, their_rtx = 0;
-    int64_t seq_ack = -1, video_base = -1, audio_base = -1, last_video_pts = 0;
-    uint32_t video_first = 0, audio_first = 0;
+    int64_t seq_ack = -1;
+    /* Sound and picture have unrelated clocks. */
+    rtp_clock video_clock{1, 1}, audio_clock{15, 8};
     uint64_t heartbeat_ms = 15000, last_heartbeat = 0, last_keyframe_ask = 0, last_report = 0, started = 0;
     unsigned packets = 0, video_frames = 0, undecrypted = 0, other_types[128] = {0};
     bool have_keyframe = false;
@@ -272,8 +273,6 @@ std::string watch_session::decrypt(bool video, const uint8_t *data, size_t len) 
     return out;
 }
 
-/* Sound and picture have unrelated clocks, so each is placed by when its first
- * packet came in. */
 void watch_session::on_packet(const stream_rtp_packet_t &p, uint64_t now) {
     packets++;
     if (p.pt < 128 && p.pt != PT_OPUS && p.pt != PT_H264 && p.pt != PT_H264_RTX && other_types[p.pt]++ == 0)
@@ -283,15 +282,12 @@ void watch_session::on_packet(const stream_rtp_packet_t &p, uint64_t now) {
     } else if (p.pt == PT_H264_RTX && p.ssrc == their_rtx && p.len > 2) {
         uint16_t original = (uint16_t)(p.payload[0] << 8 | p.payload[1]);
         frames.add(original, p.ts, p.marker, p.payload + 2, p.len - 2, now);
-    } else if (p.pt == PT_OPUS && p.ssrc == their_audio && video_base >= 0) {
-        if (audio_base < 0) {
-            audio_base = (int64_t)(now - started) * PTS_PER_MS;
-            audio_first = p.ts;
-        }
+    } else if (p.pt == PT_OPUS && p.ssrc == their_audio && have_keyframe) {
+        int64_t pts = audio_clock.pts(p.ts, (int64_t)(now - started) * PTS_PER_MS);
         std::string opus = decrypt(false, p.payload, p.len);
         lock_guard l(&g_mtx);
         if (!opus.empty())
-            sound.add((const uint8_t *)opus.data(), opus.size(), audio_base + OPUS_TO_PTS((uint32_t)(p.ts - audio_first)), *hls);
+            sound.add((const uint8_t *)opus.data(), opus.size(), pts, *hls);
     }
 }
 
@@ -307,19 +303,15 @@ void watch_session::receive_media(uint64_t now) {
         if (h264.empty()) continue;
         have_keyframe = have_keyframe || is_keyframe(h264);
         if (!have_keyframe) continue;
-        if (video_base < 0) {
-            video_base = (int64_t)(now - started) * PTS_PER_MS;
-            video_first = f.rtp_ts;
-        }
         video_frames++;
-        last_video_pts = video_base + (int64_t)(uint32_t)(f.rtp_ts - video_first);
+        int64_t pts = video_clock.pts(f.rtp_ts, (int64_t)(now - started) * PTS_PER_MS);
         lock_guard l(&g_mtx);
-        hls->video(h264, last_video_pts);
+        hls->video(h264, pts);
     }
     if (frames.take_lost()) ask_keyframe(now, KEYFRAME_NOW_MS);
     ask_keyframe(now, have_keyframe ? KEYFRAME_MS : KEYFRAME_NOW_MS);
 
-    if (video_base < 0) return;
+    if (!have_keyframe) return;
     lock_guard l(&g_mtx);
     sound.fill((int64_t)(now - started) * PTS_PER_MS - AUDIO_DELAY_PTS, *hls);
 }
@@ -331,10 +323,16 @@ std::string watch_session::watch() {
     while (problem.empty()) {
         uint64_t now = now_ms();
         bool ready;
+        sps_info picture;
         {
             lock_guard l(&g_mtx);
             if (g_watch.id != req.id) return "";
             ready = hls->ready();
+            picture = hls->picture;
+        }
+        if (picture.width != shown.width || picture.height != shown.height || picture.refs != shown.refs) {
+            shown = picture;
+            slog("[watch] picture %ux%u, %u reference frames, %u kept\n", shown.width, shown.height, shown.refs, shown.refs_kept);
         }
         if (ready) set_state(req.id, "live");
         else if (now - started > 3 * ANSWER_MS) return "No picture came in. The streamer's app may use a format the PS5 can't play.";
