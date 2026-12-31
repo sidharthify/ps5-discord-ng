@@ -40,6 +40,9 @@ extern "C" {
 #define SAMPLES_TO_PTS(n) ((n) * 15 / 8)
 #define PTS_TO_SAMPLES(n) ((n) * 8 / 15)
 #define MAX_DRIFT       (RATE / 10)
+#define LONGEST_FILL    (RATE * 5)
+#define CLOCK_JUMP_PTS  180000
+#define BEHIND_PTS      270000 /* behind for this long is no network hiccup */
 
 /* ---- RTP to frames ---- */
 
@@ -262,6 +265,25 @@ std::string hls_muxer::segment(uint32_t number) const {
 static VO_AUDIO_CODECAPI g_aac;
 static VO_MEM_OPERATOR g_aac_memory = {cmnMemAlloc, cmnMemFree, cmnMemSet, cmnMemCopy, cmnMemCheck, NULL, NULL};
 
+int64_t rtp_clock::pts(uint32_t ts, int64_t arrived) {
+    int64_t step = newest < 0 ? 0 : (int32_t)(ts - last);
+    if (newest < 0) base = arrived;
+    last = ts;
+    ticks += step;
+    int64_t at = base + ticks * num / den;
+
+    if (at >= arrived - CLOCK_JUMP_PTS) behind_since = -1;
+    else if (behind_since < 0) behind_since = arrived;
+    bool behind = behind_since >= 0 && arrived - behind_since > BEHIND_PTS;
+    if (behind || at > arrived + CLOCK_JUMP_PTS || step * num / den < -CLOCK_JUMP_PTS) {
+        at = base = std::max(arrived, newest + 1);
+        ticks = 0;
+        behind_since = -1;
+    }
+    newest = std::max(newest, at);
+    return at;
+}
+
 audio_track::audio_track() {
     int err = 0;
     decoder = opus_decoder_create(RATE, CHANNELS, &err);
@@ -297,7 +319,12 @@ void audio_track::push(const int16_t *pcm, size_t frames, hls_muxer &out) {
 void audio_track::fill(int64_t pts, hls_muxer &out) {
     static const int16_t silence[AAC_FRAME * CHANNELS] = {0};
     if (start_pts < 0) start_pts = pts;
-    for (int64_t gap = PTS_TO_SAMPLES(pts - start_pts) - pushed; gap > 0; gap -= AAC_FRAME)
+    int64_t gap = PTS_TO_SAMPLES(pts - start_pts) - pushed;
+    if (gap > LONGEST_FILL) {
+        start_pts += SAMPLES_TO_PTS(gap);
+        return;
+    }
+    for (; gap > 0; gap -= AAC_FRAME)
         push(silence, (size_t)std::min<int64_t>(gap, AAC_FRAME), out);
 }
 
